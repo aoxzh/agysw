@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,7 +28,7 @@ func cmdTray(lang i18n.Lang) error {
 				return nil
 			}
 		}
-		return fmt.Errorf(i18n.Pick(lang,
+		return errors.New(i18n.Pick(lang,
 			"Agysw.app not found in /Applications; download Agysw-*-macos-universal.dmg from GitHub Releases",
 			"未在 /Applications 中找到 Agysw.app，请从 GitHub Releases 下载 macOS 安装包 (.dmg)",
 		))
@@ -50,7 +51,7 @@ func cmdTray(lang i18n.Lang) error {
 			return nil
 		}
 	}
-	return fmt.Errorf(i18n.Pick(lang,
+	return errors.New(i18n.Pick(lang,
 		"agysw-tray not found beside agysw or in PATH; install the Linux release archive or .deb package",
 		"未找到 agysw-tray，请从 GitHub Releases 下载完整的 Linux 发行包或 .deb 安装包",
 	))

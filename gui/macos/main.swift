@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import Foundation
 import ServiceManagement
 import SwiftUI
@@ -86,28 +87,33 @@ func maskEmail(_ email: String) -> String {
 // MARK: - CLI Bridge
 
 enum AgyswCLI {
-    static func binaryPath() -> String {
-        if let bundled = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("agysw").path,
-           FileManager.default.isExecutableFile(atPath: bundled) {
-            return bundled
+    static func binaryPath() -> String? {
+        let selfPath = Bundle.main.executableURL?.resolvingSymlinksInPath().path
+        if let bundledURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("agysw") {
+            let bundled = bundledURL.resolvingSymlinksInPath().path
+            // Never allow recursive self-execution (e.g. case-insensitive filesystem collision).
+            if FileManager.default.isExecutableFile(atPath: bundled),
+               bundled.lowercased() != selfPath?.lowercased() {
+                return bundled
+            }
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         for p in ["\(home)/.local/bin/agysw", "/opt/homebrew/bin/agysw", "/usr/local/bin/agysw"] {
-            if FileManager.default.isExecutableFile(atPath: p) { return p }
+            if FileManager.default.isExecutableFile(atPath: p),
+               p.lowercased() != selfPath?.lowercased() {
+                return p
+            }
         }
-        return "agysw"
+        return nil
     }
 
     static func run(_ args: [String]) -> (code: Int32, stdout: Data, stderr: String) {
-        let proc = Process()
-        let bin = binaryPath()
-        if bin.contains("/") {
-            proc.executableURL = URL(fileURLWithPath: bin)
-            proc.arguments = args
-        } else {
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            proc.arguments = ["agysw"] + args
+        guard let bin = binaryPath() else {
+            return (-1, Data(), "agysw CLI binary not found inside Agysw.app or PATH")
         }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = args
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
@@ -196,7 +202,7 @@ final class SwitcherStore: ObservableObject {
     }
 
     func addViaOfficialTerminal() {
-        let bin = AgyswCLI.binaryPath().replacingOccurrences(of: "\"", with: "\\\"")
+        let bin = (AgyswCLI.binaryPath() ?? "agysw").replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application "Terminal"
             activate
@@ -745,6 +751,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.activate(ignoringOtherApps: true)
         }
     }
+}
+
+// Single-instance advisory lock so duplicate menu bar icons can never spawn.
+func acquireSingleInstanceLock() -> Int32 {
+    let lockPath = "/tmp/agysw-tray-\(getuid()).lock"
+    let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+    if fd < 0 { return -1 }
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        close(fd)
+        return -1
+    }
+    return fd
+}
+
+let instanceLockFD = acquireSingleInstanceLock()
+if instanceLockFD < 0 {
+    exit(0)
 }
 
 MainActor.assumeIsolated {

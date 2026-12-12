@@ -2,6 +2,11 @@
 
 All notable changes to `agysw` are documented in this file.
 
+## [v0.2.1] - 2026-12-12
+
+### Fixed
+- **macOS (`Agysw.app`)**: Fixed an APFS case-insensitive filename collision between the GUI executable (`Agysw`) and the bundled CLI (`agysw`) that caused the menu bar app to recursively spawn itself. The GUI executable is now named `agysw-tray` (`CFBundleExecutable = agysw-tray`), paired with a POSIX `flock` single-instance lock, a self-exec guard, and a CI build verification asserting distinct CLI/GUI hashes and `agysw --version` execution.
+
 ## [v0.2.0] - 2026-12-12
 
 ### Added

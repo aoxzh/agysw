@@ -17,8 +17,8 @@ import (
 	"agysw/internal/updater"
 )
 
-// version is overridden at build time via -ldflags "-X main.version=0.2.0".
-var version = "0.2.0"
+// version is overridden at build time via -ldflags "-X main.version=0.2.1".
+var version = "0.2.1"
 
 func usageText(lang i18n.Lang) string {
 	if lang == i18n.LangZH {

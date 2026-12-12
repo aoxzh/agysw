@@ -21,11 +21,13 @@
 
 Non-secret account metadata (email, alias, auth method, preferences) is stored in `config.json` (`0600` permissions on Unix). OAuth tokens are never stored in `config.json`:
 
-| Platform | Live Antigravity Slot | `agysw` Managed Vault | Pre-Switch Backups |
+| Platform | Live Antigravity Slot | `agysw` Managed Vault | Pre-Switch Rolling Backups (Last 5) |
 | :--- | :--- | :--- | :--- |
-| **Windows** | Windows Credential Manager (`gemini:antigravity`, raw UTF-8) | Windows Credential Manager (`agysw:acct:<id>`), transparent DPAPI current-user encrypted fallback for >2560-byte blobs | Rolling 5 DPAPI-encrypted `.dpapi` files in `%APPDATA%\agysw\backups\` |
-| **macOS** | macOS Keychain (`gemini` / `antigravity` via `/usr/bin/security -i` stdin) | macOS Keychain (`agysw` / `<id>` via stdin, never in `ps` args) | Rolling 5 `0600` files in `~/Library/Application Support/agysw/backups/` |
-| **Linux** | Secret Service (`secret-tool`, attributes `service=gemini`, `username=antigravity`) or `0600` fallback file | Secret Service (`service=agysw`, `username=<id>`) or `0600` file in `$XDG_CONFIG_HOME/agysw/vault/` | Rolling 5 `0600` files in `$XDG_CONFIG_HOME/agysw/backups/` |
+| **Windows** | Windows Credential Manager (`gemini:antigravity`, raw UTF-8) | Windows Credential Manager (`agysw:acct:<id>`), transparent DPAPI current-user encrypted fallback for >2560-byte blobs | DPAPI current-user encrypted `.dpapi` files in `%APPDATA%\agysw\backups\` |
+| **macOS** | macOS Keychain (`gemini` / `antigravity` via `/usr/bin/security -i` stdin) | macOS Keychain (`agysw` / `<id>` via stdin, never in `ps` args) | AES-256-GCM encrypted `.enc` (`0600`) files in `~/Library/Application Support/agysw/backups/`, keyed by a random 256-bit key stored in macOS Keychain (`agysw` / `backup-key`) |
+| **Linux** | Secret Service (`secret-tool`, attributes `service=gemini`, `username=antigravity`) or `0600` fallback file | Secret Service (`service=agysw`, `username=<id>`) or `0600` file in `$XDG_CONFIG_HOME/agysw/vault/` | AES-256-GCM encrypted `.enc` (`0600`) files in `$XDG_CONFIG_HOME/agysw/backups/`, keyed by a random 256-bit key in Secret Service (or a `0600` key file on headless systems without D-Bus/Secret Service) |
+
+> **Backup protection vs. OS Keyring**: Live credentials and saved account snapshots live in your OS keyring (Windows Credential Manager, macOS Keychain, or Linux Secret Service). Local rolling backups are written as encrypted files (`0600` on Unix) prior to every switch or login mutation; if a backup cannot be written safely, `agysw` aborts the switch before modifying live credentials.
 
 ## Responsible Use
 

@@ -206,6 +206,7 @@ type panelModel struct {
 	DesktopInstalled bool
 	DesktopRunning   bool
 	UpdateVersion    string // non-empty when a newer GitHub release is available
+	LoadError        string // non-empty if config.json could not be read
 	BusyText         string
 	FlashText        string
 	HoverKind        hitKind
@@ -714,7 +715,14 @@ func renderPanel(m panelModel, dark bool, scale float64) (*dibCanvas, []hitTarge
 
 	// 2. Account Cards
 	cardW := logW - pad*2
-	if len(m.Accounts) == 0 {
+	if m.LoadError != "" && len(m.Accounts) == 0 {
+		bdr := pal.BannerBorder
+		c.drawRoundedRect(c.sc(pad), c.sc(y), c.sc(cardW), c.sc(74), c.sc(11), pal.CardBg, &bdr, c.sc(1))
+		errTitle := i18n.Pick(m.Lang, "Failed to load account state", "读取账号状态失败")
+		c.drawText(errTitle, c.sc(pad+14), c.sc(y+14), c.sc(cardW-28), c.sc(22), fCardTitle, pal.TextPrimary, dtCenter|dtVCenter|dtSingleLine)
+		c.drawText(m.LoadError, c.sc(pad+14), c.sc(y+38), c.sc(cardW-28), c.sc(22), fCardSub, pal.TextSecondary, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
+		y += 74 + 12
+	} else if len(m.Accounts) == 0 {
 		bdr := pal.CardBorder
 		c.drawRoundedRect(c.sc(pad), c.sc(y), c.sc(cardW), c.sc(74), c.sc(11), pal.CardBg, &bdr, c.sc(1))
 		emptyTitle := i18n.Pick(m.Lang, "No saved accounts yet", "暂无已保存账号")

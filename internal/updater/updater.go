@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -65,9 +66,27 @@ func CheckAppBundle(currentVersion string) (*Info, error) {
 	return CheckWithEndpoint(currentVersion, LatestAPIURL, runtime.GOOS, runtime.GOARCH, runtime.GOOS == "darwin")
 }
 
+func newHTTPClient(timeout time.Duration, checkRedirect func(*http.Request, []*http.Request) error) *http.Client {
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: checkRedirect,
+	}
+}
+
 // CheckWithEndpoint allows isolated unit tests to point at a local httptest server.
 func CheckWithEndpoint(currentVersion, apiURL, goos, goarch string, macAppBundle bool) (*Info, error) {
-	client := &http.Client{Timeout: 12 * time.Second}
+	client := newHTTPClient(15*time.Second, nil)
 	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
@@ -218,18 +237,15 @@ func downloadVerifiedInternal(info *Info, enforceHost bool) ([]byte, error) {
 		}
 	}
 
-	client := &http.Client{
-		Timeout: 90 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("too many redirects")
-			}
-			if enforceHost && (req.URL.Scheme != "https" || !allowedRedirectHost(req.URL.Hostname())) {
-				return fmt.Errorf("blocked redirect to untrusted host %q", req.URL.Hostname())
-			}
-			return nil
-		},
-	}
+	client := newHTTPClient(90*time.Second, func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		if enforceHost && (req.URL.Scheme != "https" || !allowedRedirectHost(req.URL.Hostname())) {
+			return fmt.Errorf("blocked redirect to untrusted host %q", req.URL.Hostname())
+		}
+		return nil
+	})
 
 	sumData, err := httpGetBytes(client, info.ChecksumsURL, info.CurrentVersion, 1<<20)
 	if err != nil {
@@ -287,18 +303,22 @@ func LookupChecksum(data []byte, targetName string) (string, bool) {
 	return "", false
 }
 
-// ApplyToDir downloads, verifies, and seamlessly replaces matching agysw binaries in targetDir.
+// ApplyToDir downloads, verifies SHA-256 and executable headers, and atomically replaces matching agysw binaries in targetDir.
 // Returns the list of updated binary paths.
 func ApplyToDir(info *Info, targetDir string) ([]string, error) {
 	archive, err := DownloadVerified(info)
 	if err != nil {
 		return nil, err
 	}
-	return ExtractAndReplace(archive, info.AssetName, targetDir)
+	return extractAndReplaceInternal(archive, info.AssetName, targetDir, true)
 }
 
 // ExtractAndReplace extracts binaries from a verified .zip or .tar.gz archive and swaps them atomically.
 func ExtractAndReplace(archive []byte, assetName, targetDir string) ([]string, error) {
+	return extractAndReplaceInternal(archive, assetName, targetDir, false)
+}
+
+func extractAndReplaceInternal(archive []byte, assetName, targetDir string, verifyHeaders bool) ([]string, error) {
 	files, err := extractBinaries(archive, assetName)
 	if err != nil {
 		return nil, err
@@ -306,20 +326,80 @@ func ExtractAndReplace(archive []byte, assetName, targetDir string) ([]string, e
 	if len(files) == 0 {
 		return nil, fmt.Errorf("no agysw binaries found inside %s", assetName)
 	}
+	for name, content := range files {
+		if len(content) == 0 {
+			return nil, fmt.Errorf("extracted binary %s is empty", name)
+		}
+		if verifyHeaders {
+			if err := ValidateExecutableHeader(name, content); err != nil {
+				return nil, fmt.Errorf("verify %s: %w", name, err)
+			}
+		}
+	}
 
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return nil, err
 	}
 
+	type swappedItem struct {
+		dest    string
+		oldPath string
+		hadOld  bool
+	}
+	var swapped []swappedItem
 	var updated []string
+
+	rollback := func() {
+		for i := len(swapped) - 1; i >= 0; i-- {
+			it := swapped[i]
+			_ = os.Remove(it.dest)
+			if it.hadOld {
+				_ = os.Rename(it.oldPath, it.dest)
+			}
+		}
+	}
+
 	for name, content := range files {
 		dest := filepath.Join(targetDir, name)
-		if err := replaceBinaryAtomic(dest, content); err != nil {
-			return updated, fmt.Errorf("replace %s: %w", name, err)
+		oldPath, hadOld, err := replaceBinaryStaged(dest, content)
+		if err != nil {
+			rollback()
+			return nil, fmt.Errorf("replace %s: %w", name, err)
 		}
+		swapped = append(swapped, swappedItem{dest: dest, oldPath: oldPath, hadOld: hadOld})
 		updated = append(updated, dest)
 	}
+
+	// Best-effort cleanup of .old backups after every binary succeeded.
+	for _, it := range swapped {
+		if it.hadOld {
+			_ = os.Remove(it.oldPath)
+		}
+	}
 	return updated, nil
+}
+
+// ValidateExecutableHeader checks that extracted binary bytes carry a valid PE, ELF, or Mach-O header.
+func ValidateExecutableHeader(name string, data []byte) error {
+	if len(data) < 4 {
+		return errors.New("binary too small to contain executable header")
+	}
+	if strings.HasSuffix(strings.ToLower(name), ".exe") {
+		if data[0] != 'M' || data[1] != 'Z' {
+			return errors.New("invalid Windows PE executable header")
+		}
+		return nil
+	}
+	// ELF (\x7fELF) or Mach-O (32/64/universal big/little endian)
+	if bytes.HasPrefix(data, []byte{0x7f, 'E', 'L', 'F'}) {
+		return nil
+	}
+	magic := string(data[:4])
+	switch magic {
+	case "\xfe\xed\xfa\xce", "\xce\xfa\xed\xfe", "\xfe\xed\xfa\xcf", "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe", "\xbe\xba\xfe\xca":
+		return nil
+	}
+	return errors.New("unrecognized Unix executable header")
 }
 
 func extractBinaries(archive []byte, assetName string) (map[string][]byte, error) {
@@ -391,13 +471,14 @@ func extractBinaries(archive []byte, assetName string) (map[string][]byte, error
 	return out, nil
 }
 
-// replaceBinaryAtomic swaps dest safely even if dest is currently executing on Windows
+// replaceBinaryStaged swaps dest safely even if dest is currently executing on Windows
 // (Windows permits renaming a running .exe to .old before moving the new binary into place).
-func replaceBinaryAtomic(dest string, content []byte) error {
+// Returns (oldPath, hadOld, err) so callers can roll back across multiple binaries on partial failure.
+func replaceBinaryStaged(dest string, content []byte) (string, bool, error) {
 	dir := filepath.Dir(dest)
 	tmp, err := os.CreateTemp(dir, ".agysw-upd-*")
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	tmpPath := tmp.Name()
 	cleanupTmp := true
@@ -408,14 +489,14 @@ func replaceBinaryAtomic(dest string, content []byte) error {
 	}()
 	if _, err := tmp.Write(content); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", false, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", false, err
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		return "", false, err
 	}
 	_ = os.Chmod(tmpPath, 0o755)
 
@@ -425,7 +506,7 @@ func replaceBinaryAtomic(dest string, content []byte) error {
 	hadOld := false
 	if _, err := os.Stat(dest); err == nil {
 		if err := os.Rename(dest, oldPath); err != nil {
-			return fmt.Errorf("move active binary aside: %w", err)
+			return "", false, fmt.Errorf("move active binary aside: %w", err)
 		}
 		hadOld = true
 	}
@@ -434,13 +515,10 @@ func replaceBinaryAtomic(dest string, content []byte) error {
 		if hadOld {
 			_ = os.Rename(oldPath, dest)
 		}
-		return fmt.Errorf("install new binary: %w", err)
+		return "", false, fmt.Errorf("install new binary: %w", err)
 	}
 	cleanupTmp = false
-
-	// Best-effort cleanup immediately; on Windows if old binary is still running, CleanupOld removes it on next boot.
-	_ = os.Remove(oldPath)
-	return nil
+	return oldPath, hadOld, nil
 }
 
 // CleanupOld removes leftover .old binaries from a previous seamless Windows self-update.

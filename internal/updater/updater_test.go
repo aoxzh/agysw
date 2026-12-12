@@ -115,3 +115,21 @@ func TestCheckDownloadVerifyAndReplace(t *testing.T) {
 		t.Fatalf("agysw.exe content = %q, want NEW-CLI-BINARY", gotCLI)
 	}
 }
+
+func TestValidateExecutableHeader(t *testing.T) {
+	if err := ValidateExecutableHeader("agysw.exe", []byte("MZ\x90\x00")); err != nil {
+		t.Fatalf("valid PE should pass: %v", err)
+	}
+	if err := ValidateExecutableHeader("agysw.exe", []byte("<html>404</html>")); err == nil {
+		t.Fatalf("HTML masquerading as exe must fail")
+	}
+	if err := ValidateExecutableHeader("agysw", []byte{0x7f, 'E', 'L', 'F'}); err != nil {
+		t.Fatalf("valid ELF should pass: %v", err)
+	}
+	if err := ValidateExecutableHeader("agysw", []byte{0xcf, 0xfa, 0xed, 0xfe}); err != nil {
+		t.Fatalf("valid Mach-O 64-bit should pass: %v", err)
+	}
+	if err := ValidateExecutableHeader("agysw", []byte("plain text")); err == nil {
+		t.Fatalf("plain text masquerading as Unix binary must fail")
+	}
+}

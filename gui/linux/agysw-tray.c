@@ -52,6 +52,8 @@ static AppIndicator *g_indicator = NULL;
 static GtkWidget *g_window = NULL;
 static GtkWidget *g_content_box = NULL;
 static AppState g_state;
+static bool g_state_loaded = false;
+static char g_load_error[256] = "";
 static UpdateInfo g_update;
 static char g_cli_path[512] = "agysw";
 static char g_self_path[512] = "agysw-tray";
@@ -118,7 +120,7 @@ static void mask_email(const char *email, char *out, size_t out_sz) {
     }
 }
 
-static char *run_cli(const char *const argv[], int *exit_code) {
+static char *run_cli(const char *const argv[], int *exit_code, char **err_out) {
     gchar *stdout_buf = NULL;
     gchar *stderr_buf = NULL;
     gint status = 0;
@@ -130,6 +132,16 @@ static char *run_cli(const char *const argv[], int *exit_code) {
         NULL, NULL,
         &stdout_buf, &stderr_buf, &status, &err
     );
+    if (err_out) {
+        if (!ok && err && err->message) {
+            *err_out = g_strdup(err->message);
+        } else if (stderr_buf && stderr_buf[0] != '\0') {
+            *err_out = stderr_buf;
+            stderr_buf = NULL;
+        } else {
+            *err_out = NULL;
+        }
+    }
     if (err) g_error_free(err);
     if (stderr_buf) g_free(stderr_buf);
     if (exit_code) {
@@ -173,7 +185,7 @@ static bool json_get_bool(const char *json, const char *key, bool fallback) {
 
 static void parse_state_json(const char *json) {
     memset(&g_state, 0, sizeof(g_state));
-    snprintf(g_state.version, sizeof(g_state.version), "0.2.0");
+    snprintf(g_state.version, sizeof(g_state.version), "0.2.2");
     snprintf(g_state.lang, sizeof(g_state.lang), "en");
     g_state.keep_pinned = true;
     g_state.relaunch_desktop = true;
@@ -239,13 +251,29 @@ static void show_info_dialog(const char *title, const char *msg) {
     gtk_widget_destroy(d);
 }
 
+static void show_error_dialog(const char *title, const char *msg) {
+    GtkWidget *d = gtk_message_dialog_new(
+        g_window ? GTK_WINDOW(g_window) : NULL,
+        GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_OK, "%s",
+        (msg && msg[0]) ? msg : tr("Operation failed.", "操作失败。")
+    );
+    gtk_window_set_title(GTK_WINDOW(d), title);
+    gtk_dialog_run(GTK_DIALOG(d));
+    gtk_widget_destroy(d);
+}
+
 static void do_switch_id(const char *id) {
     char id_copy[128];
     snprintf(id_copy, sizeof(id_copy), "%s", id);
     const char *argv[] = {g_cli_path, "use", id_copy, NULL};
     int code = 0;
-    char *out = run_cli(argv, &code);
+    char *err_msg = NULL;
+    char *out = run_cli(argv, &code, &err_msg);
+    if (code != 0) {
+        show_error_dialog(tr("Switch Failed", "切换失败"), err_msg ? err_msg : out);
+    }
     if (out) g_free(out);
+    if (err_msg) g_free(err_msg);
     refresh_state();
 }
 
@@ -260,8 +288,13 @@ static void on_capture_clicked(GtkWidget *widget, gpointer data) {
     (void)data;
     const char *argv[] = {g_cli_path, "capture", NULL};
     int code = 0;
-    char *out = run_cli(argv, &code);
+    char *err_msg = NULL;
+    char *out = run_cli(argv, &code, &err_msg);
+    if (code != 0) {
+        show_error_dialog(tr("Capture Failed", "导入失败"), err_msg ? err_msg : out);
+    }
     if (out) g_free(out);
+    if (err_msg) g_free(err_msg);
     refresh_state();
 }
 
@@ -319,8 +352,13 @@ static void on_alias_clicked(GtkWidget *widget, gpointer data) {
         const char *val = gtk_entry_get_text(GTK_ENTRY(entry));
         const char *argv[] = {g_cli_path, "alias", a->id, (val && val[0]) ? val : "--clear", NULL};
         int code = 0;
-        char *out = run_cli(argv, &code);
+        char *err_msg = NULL;
+        char *out = run_cli(argv, &code, &err_msg);
+        if (code != 0) {
+            show_error_dialog(tr("Alias Update Failed", "设置别名失败"), err_msg ? err_msg : out);
+        }
         if (out) g_free(out);
+        if (err_msg) g_free(err_msg);
         refresh_state();
     }
     gtk_widget_destroy(dlg);
@@ -340,8 +378,13 @@ static void on_remove_clicked(GtkWidget *widget, gpointer data) {
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_YES) {
         const char *argv[] = {g_cli_path, "rm", a->id, NULL};
         int code = 0;
-        char *out = run_cli(argv, &code);
+        char *err_msg = NULL;
+        char *out = run_cli(argv, &code, &err_msg);
+        if (code != 0) {
+            show_error_dialog(tr("Remove Failed", "移除失败"), err_msg ? err_msg : out);
+        }
         if (out) g_free(out);
+        if (err_msg) g_free(err_msg);
         refresh_state();
     }
     gtk_widget_destroy(dlg);
@@ -350,14 +393,17 @@ static void on_remove_clicked(GtkWidget *widget, gpointer data) {
 static void check_updates(bool interactive) {
     const char *argv[] = {g_cli_path, "update", "--check", "--json", NULL};
     int code = 0;
-    char *out = run_cli(argv, &code);
+    char *err_msg = NULL;
+    char *out = run_cli(argv, &code, &err_msg);
     if (!out || code != 0) {
-        if (out) g_free(out);
         if (interactive) {
-            show_info_dialog("agysw", tr("Failed to check GitHub Releases.", "检查 GitHub 新版本失败。"));
+            show_error_dialog("agysw", err_msg ? err_msg : tr("Failed to check GitHub Releases.", "检查 GitHub 新版本失败。"));
         }
+        if (out) g_free(out);
+        if (err_msg) g_free(err_msg);
         return;
     }
+    if (err_msg) g_free(err_msg);
     g_update.available = json_get_bool(out, "available", false);
     json_get_string(out, "current_version", g_update.current_version, sizeof(g_update.current_version));
     json_get_string(out, "latest_version", g_update.latest_version, sizeof(g_update.latest_version));
@@ -392,13 +438,17 @@ static void check_updates(bool interactive) {
 
     const char *upd_argv[] = {g_cli_path, "update", "--yes", NULL};
     int ucode = 0;
-    char *uout = run_cli(upd_argv, &ucode);
-    if (uout) g_free(uout);
+    char *uerr = NULL;
+    char *uout = run_cli(upd_argv, &ucode, &uerr);
     if (ucode == 0) {
+        if (uout) g_free(uout);
+        if (uerr) g_free(uerr);
         char *relaunch[] = {g_self_path, NULL};
         execv(g_self_path, relaunch);
     } else {
-        show_info_dialog("agysw", tr("Seamless update failed. Run `agysw update` in terminal for details.", "无感更新失败，请在终端运行 `agysw update` 查看详情。"));
+        show_error_dialog("agysw", uerr ? uerr : tr("Seamless update failed. Run `agysw update` in terminal for details.", "无感更新失败，请在终端运行 `agysw update` 查看详情。"));
+        if (uout) g_free(uout);
+        if (uerr) g_free(uerr);
     }
 }
 
@@ -417,8 +467,13 @@ static void on_toggle_setting(GtkWidget *w, gpointer data) {
     else if (strcmp(key, "mask_emails") == 0) next = !g_state.mask_emails;
     const char *argv[] = {g_cli_path, "config", "set", key, next ? "true" : "false", NULL};
     int code = 0;
-    char *out = run_cli(argv, &code);
+    char *err_msg = NULL;
+    char *out = run_cli(argv, &code, &err_msg);
+    if (code != 0) {
+        show_error_dialog(tr("Setting Failed", "保存设置失败"), err_msg ? err_msg : out);
+    }
     if (out) g_free(out);
+    if (err_msg) g_free(err_msg);
     refresh_state();
 }
 
@@ -428,8 +483,19 @@ static void on_toggle_lang(GtkWidget *w, gpointer data) {
     const char *next = is_zh() ? "en" : "zh";
     const char *argv[] = {g_cli_path, "config", "set", "language", next, NULL};
     int code = 0;
-    char *out = run_cli(argv, &code);
+    char *err_msg = NULL;
+    char *out = run_cli(argv, &code, &err_msg);
+    if (code != 0) {
+        show_error_dialog(tr("Language Failed", "切换语言失败"), err_msg ? err_msg : out);
+    }
     if (out) g_free(out);
+    if (err_msg) g_free(err_msg);
+    refresh_state();
+}
+
+static void on_retry_clicked(GtkWidget *w, gpointer data) {
+    (void)w;
+    (void)data;
     refresh_state();
 }
 
@@ -551,14 +617,29 @@ static void rebuild_ui(void) {
     gtk_box_pack_end(GTK_BOX(hdr), lang_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(g_content_box), hdr, FALSE, FALSE, 4);
 
-    /* Account cards */
-    if (g_state.account_count == 0) {
+    /* Account cards / load error / empty state */
+    if (!g_state_loaded && g_load_error[0] != '\0') {
+        GtkWidget *err_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        GtkWidget *err_lbl = gtk_label_new(tr("Failed to load account state", "读取账号状态失败"));
+        gtk_style_context_add_class(gtk_widget_get_style_context(err_lbl), "agysw-card-title");
+        GtkWidget *err_det = gtk_label_new(g_load_error);
+        gtk_label_set_line_wrap(GTK_LABEL(err_det), TRUE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(err_det), "agysw-sub");
+        GtkWidget *retry_btn = gtk_button_new_with_label(tr("Retry", "重试"));
+        gtk_style_context_add_class(gtk_widget_get_style_context(retry_btn), "agysw-sec-btn");
+        g_signal_connect(retry_btn, "clicked", G_CALLBACK(on_retry_clicked), NULL);
+        gtk_box_pack_start(GTK_BOX(err_box), err_lbl, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(err_box), err_det, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(err_box), retry_btn, FALSE, FALSE, 4);
+        gtk_box_pack_start(GTK_BOX(g_content_box), err_box, FALSE, FALSE, 6);
+    } else if (g_state.account_count == 0) {
         GtkWidget *empty = gtk_label_new(tr("No saved accounts yet. Click Capture or + Add Account.", "暂无已保存账号，请点击「导入当前」或「+ 添加新账号」。"));
         gtk_style_context_add_class(gtk_widget_get_style_context(empty), "agysw-sub");
         gtk_widget_set_margin_top(empty, 14);
         gtk_widget_set_margin_bottom(empty, 14);
         gtk_box_pack_start(GTK_BOX(g_content_box), empty, FALSE, FALSE, 0);
     } else {
+        GtkWidget *list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
         for (int i = 0; i < g_state.account_count; i++) {
             Account *a = &g_state.accounts[i];
             bool active = strcmp(a->id, g_state.live_id) == 0;
@@ -601,7 +682,17 @@ static void rebuild_ui(void) {
             g_signal_connect(al_btn, "clicked", G_CALLBACK(on_alias_clicked), GINT_TO_POINTER(i));
             gtk_box_pack_end(GTK_BOX(card), al_btn, FALSE, FALSE, 0);
 
-            gtk_box_pack_start(GTK_BOX(g_content_box), card, FALSE, FALSE, 0);
+            gtk_box_pack_start(GTK_BOX(list_box), card, FALSE, FALSE, 0);
+        }
+        if (g_state.account_count > 5) {
+            GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+            gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+            gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+            gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), 320);
+            gtk_container_add(GTK_CONTAINER(scroll), list_box);
+            gtk_box_pack_start(GTK_BOX(g_content_box), scroll, FALSE, FALSE, 0);
+        } else {
+            gtk_box_pack_start(GTK_BOX(g_content_box), list_box, FALSE, FALSE, 0);
         }
     }
 
@@ -649,11 +740,18 @@ static void rebuild_ui(void) {
 static void refresh_state(void) {
     const char *argv[] = {g_cli_path, "state", "--json", NULL};
     int code = 0;
-    char *out = run_cli(argv, &code);
+    char *err_msg = NULL;
+    char *out = run_cli(argv, &code, &err_msg);
     if (out && code == 0) {
         parse_state_json(out);
+        g_state_loaded = true;
+        g_load_error[0] = '\0';
+    } else {
+        snprintf(g_load_error, sizeof(g_load_error), "%s",
+            (err_msg && err_msg[0]) ? err_msg : tr("agysw CLI did not return valid state.", "agysw CLI 未返回有效状态。"));
     }
     if (out) g_free(out);
+    if (err_msg) g_free(err_msg);
     rebuild_ui();
     rebuild_tray_menu();
 }
@@ -662,7 +760,7 @@ static gboolean on_watch_tick(gpointer data) {
     (void)data;
     const char *argv[] = {g_cli_path, "watch-once", "--json", NULL};
     int code = 0;
-    char *out = run_cli(argv, &code);
+    char *out = run_cli(argv, &code, NULL);
     if (out) {
         if (code == 0 && strstr(out, "\"Kind\"")) {
             refresh_state();

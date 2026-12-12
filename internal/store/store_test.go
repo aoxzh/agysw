@@ -18,6 +18,7 @@ type memBackend struct {
 	liveWritten time.Time
 	vault       map[string][]byte
 	failWrite   bool
+	failBackup  bool
 }
 
 func newMemBackend() *memBackend {
@@ -70,6 +71,9 @@ func (m *memBackend) DeleteVault(accountID string) error {
 }
 
 func (m *memBackend) ProtectBackup(plain []byte) ([]byte, error) {
+	if m.failBackup {
+		return nil, errors.New("simulated backup encryption failure")
+	}
 	// Test double: prefix bytes so tests don't depend on host DPAPI state.
 	return append([]byte("MOCKENC:"), plain...), nil
 }
@@ -256,5 +260,199 @@ func TestWatchTickPinRestoreAndAutoImport(t *testing.T) {
 	ev2, err := st.WatchTick(&ws)
 	if err != nil || ev2 == nil || ev2.Kind != "imported" || ev2.Account.Email != "carol@gmail.com" {
 		t.Fatalf("expected unknown account C to be auto-imported, got ev=%+v err=%v", ev2, err)
+	}
+}
+
+func TestReSelectingActiveAccountRefreshesWithoutOverwriteOrRestart(t *testing.T) {
+	st, be, _, relaunched := newTestStore(t)
+
+	credV1 := makeCred("alice@gmail.com", "sub-a", "at-v1", "rt-v1")
+	_ = be.WriteLive(credV1)
+	acctA, _, err := st.CaptureLive("work")
+	if err != nil {
+		t.Fatalf("CaptureLive failed: %v", err)
+	}
+
+	// Simulate official Antigravity refreshing A's token in the live keyring.
+	credV2 := makeCred("alice@gmail.com", "sub-a", "at-v2-refreshed", "rt-v2")
+	_ = be.WriteLive(credV2)
+
+	res, err := st.Switch("work", SwitchOptions{StopTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("Switch to already-active account failed: %v", err)
+	}
+	if !res.AlreadyActive {
+		t.Fatalf("expected AlreadyActive=true, got %+v", res)
+	}
+	if *relaunched || res.DesktopRelaunched {
+		t.Fatalf("re-selecting already-active account must not restart Desktop")
+	}
+
+	// Live slot must still contain refreshed v2 token, NOT stale v1!
+	liveNow, _, err := be.ReadLive()
+	if err != nil || string(liveNow) != string(credV2) {
+		t.Fatalf("live token was overwritten: got %s, want %s", liveNow, credV2)
+	}
+	// Vault snapshot should also be refreshed to v2.
+	vaultNow, err := be.ReadVault(acctA.ID)
+	if err != nil || string(vaultNow) != string(credV2) {
+		t.Fatalf("expected vault snapshot to be refreshed to v2")
+	}
+
+	// Explicit Force re-apply should write vault snapshot and relaunch Desktop.
+	_ = be.WriteVault(acctA.ID, credV1)
+	resForce, err := st.Switch("work", SwitchOptions{Force: true, StopTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("Switch --force failed: %v", err)
+	}
+	if resForce.AlreadyActive || !resForce.CredentialSwitched || !*relaunched {
+		t.Fatalf("expected Force switch to re-apply and relaunch, got %+v", resForce)
+	}
+	liveAfterForce, _, _ := be.ReadLive()
+	if string(liveAfterForce) != string(credV1) {
+		t.Fatalf("expected Force switch to apply vault snapshot")
+	}
+}
+
+func TestAddViaOfficialLoginBlocksConcurrentWatchTick(t *testing.T) {
+	st, be, _, _ := newTestStore(t)
+	credA := makeCred("alice@gmail.com", "sub-a", "at-a", "rt-a")
+	credB := makeCred("bob@gmail.com", "sub-b", "at-b1", "rt-b")
+	credB2 := makeCred("bob@gmail.com", "sub-b", "at-b2", "rt-b")
+
+	_ = be.WriteLive(credA)
+	_, _, _ = st.CaptureLive("a")
+	_ = be.WriteLive(credB)
+	acctB, _, _ := st.CaptureLive("b")
+	_, _ = st.SetPinned("a")
+	_ = be.WriteLive(credA)
+
+	// Separate Store instance pointing at the same HomeDir & Backend simulates a background
+	// daemon process polling WatchTick while `agysw add` is running.
+	daemonStore := &Store{
+		HomeDir: st.HomeDir,
+		Backend: be,
+		Desktop: st.Desktop,
+	}
+	var ws WatchState
+	if _, err := daemonStore.WatchTick(&ws); err != nil {
+		t.Fatalf("init WatchTick failed: %v", err)
+	}
+
+	gotAcct, err := st.AddViaOfficialLogin("", func() error {
+		// User signs in as B, then daemon WatchTick fires BEFORE AddViaOfficialLogin completes.
+		if err := be.WriteLive(credB2); err != nil {
+			return err
+		}
+		ev, wErr := daemonStore.WatchTick(&ws)
+		if wErr != nil {
+			t.Errorf("concurrent WatchTick returned error: %v", wErr)
+		}
+		if ev != nil {
+			t.Errorf("concurrent WatchTick should skip while opLock is held, got %+v", ev)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("AddViaOfficialLogin failed: %v", err)
+	}
+	if gotAcct.ID != acctB.ID {
+		t.Fatalf("expected AddViaOfficialLogin to return B (%s), got %s", acctB.ID, gotAcct.ID)
+	}
+	liveNow, _, _ := be.ReadLive()
+	if string(liveNow) != string(credB2) {
+		t.Fatalf("expected live credential to stay B, not be restored to A")
+	}
+	cfg, _ := st.LoadConfig()
+	if cfg.PinnedID != acctB.ID {
+		t.Fatalf("expected PinnedID to become B, got %q", cfg.PinnedID)
+	}
+}
+
+func TestPreSwitchBackupFailureAbortsSwitch(t *testing.T) {
+	st, be, _, relaunched := newTestStore(t)
+	credA := makeCred("alice@gmail.com", "sub-a", "at-a", "rt-a")
+	credB := makeCred("bob@gmail.com", "sub-b", "at-b", "rt-b")
+
+	_ = be.WriteLive(credA)
+	_, _, _ = st.CaptureLive("a")
+	_ = be.WriteLive(credB)
+	_, _, _ = st.CaptureLive("b")
+
+	be.failBackup = true
+	if _, err := st.Switch("a", SwitchOptions{StopTimeout: time.Second}); err == nil {
+		t.Fatalf("expected Switch to abort when backup fails")
+	}
+	if *relaunched {
+		t.Fatalf("Desktop must not be restarted when backup fails")
+	}
+	liveNow, _, _ := be.ReadLive()
+	if string(liveNow) != string(credB) {
+		t.Fatalf("live credential must remain untouched when backup fails")
+	}
+}
+
+func TestRemovedAccountNotAutoReimportedByWatchTick(t *testing.T) {
+	st, be, _, _ := newTestStore(t)
+	credA1 := makeCred("alice@gmail.com", "sub-a", "at-a1", "rt-a")
+	credA2 := makeCred("alice@gmail.com", "sub-a", "at-a2-refreshed", "rt-a")
+
+	_ = be.WriteLive(credA1)
+	acctA, _, err := st.CaptureLive("a")
+	if err != nil {
+		t.Fatalf("CaptureLive failed: %v", err)
+	}
+
+	var ws WatchState
+	_, _ = st.WatchTick(&ws)
+
+	// User manually removes A while A is still signed in officially.
+	if _, err := st.Remove("a"); err != nil {
+		t.Fatalf("Remove failed: %v", err)
+	}
+
+	// Official client refreshes A's token in background.
+	_ = be.WriteLive(credA2)
+	ev, err := st.WatchTick(&ws)
+	if err != nil {
+		t.Fatalf("WatchTick failed: %v", err)
+	}
+	if ev != nil {
+		t.Fatalf("removed account must not be auto-reimported, got event %+v", ev)
+	}
+	cfg, _ := st.LoadConfig()
+	if len(cfg.Accounts) != 0 || cfg.PinnedID != "" {
+		t.Fatalf("expected removed account to stay removed and unpinned, got cfg=%+v", cfg)
+	}
+
+	// Explicit CaptureLive clears dismissed state and re-imports A.
+	reimported, created, err := st.CaptureLive("a-back")
+	if err != nil || !created || reimported.ID != acctA.ID {
+		t.Fatalf("explicit CaptureLive failed: acct=%+v created=%v err=%v", reimported, created, err)
+	}
+}
+
+func TestSwitchReportsPartialCLISettingsSyncFailure(t *testing.T) {
+	st, be, _, _ := newTestStore(t)
+	credA := makeCred("alice@gmail.com", "sub-a", "at-a", "rt-a")
+	credB := makeCred("bob@gmail.com", "sub-b", "at-b", "rt-b")
+
+	_ = be.WriteLive(credA)
+	_, _, _ = st.CaptureLive("a")
+	_ = be.WriteLive(credB)
+	_, _, _ = st.CaptureLive("b")
+
+	// Corrupt CLI settings.json so SyncCLISettings fails cleanly.
+	_ = os.WriteFile(filepath.Join(st.Desktop.CLIConfigDir, "settings.json"), []byte("{not-json"), 0o600)
+
+	res, err := st.Switch("a", SwitchOptions{StopTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("expected partial failure to return SwitchResult, got fatal err: %v", err)
+	}
+	if !res.CredentialSwitched {
+		t.Fatalf("expected CredentialSwitched=true")
+	}
+	if res.CLISettingsErr == nil || !res.HasPartialFailure() {
+		t.Fatalf("expected CLISettingsErr and HasPartialFailure=true, got %+v", res)
 	}
 }

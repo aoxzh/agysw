@@ -7,14 +7,14 @@ import SwiftUI
 
 // MARK: - Models (mirrors `agysw state --json` & `agysw update --check --json`)
 
-struct SettingsModel: Codable {
+struct SettingsModel: Codable, Sendable, Equatable {
     var keep_pinned: Bool
     var relaunch_desktop: Bool
     var mask_emails: Bool
     var language: String
 }
 
-struct AccountModel: Codable, Identifiable, Equatable {
+struct AccountModel: Codable, Identifiable, Equatable, Sendable {
     var id: String
     var email: String
     var alias: String?
@@ -42,7 +42,7 @@ struct AccountModel: Codable, Identifiable, Equatable {
     }
 }
 
-struct StateSnapshot: Codable {
+struct StateSnapshot: Codable, Sendable, Equatable {
     var version: String
     var lang: String
     var config_dir: String
@@ -56,7 +56,7 @@ struct StateSnapshot: Codable {
     var accounts: [AccountModel]
 }
 
-struct UpdateInfo: Codable {
+struct UpdateInfo: Codable, Sendable, Equatable {
     var current_version: String
     var latest_version: String
     var tag_name: String
@@ -67,7 +67,7 @@ struct UpdateInfo: Codable {
     var checksums_url: String
 }
 
-struct WatchEvent: Codable {
+struct WatchEvent: Codable, Sendable {
     var Kind: String?
     var Account: AccountModel?
 }
@@ -84,14 +84,35 @@ func maskEmail(_ email: String) -> String {
     }
 }
 
+func bundledVersionString() -> String {
+    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.2"
+}
+
 // MARK: - CLI Bridge
+
+struct CLIResult: Sendable {
+    let code: Int32
+    let stdout: Data
+    let stderr: String
+
+    var stdoutText: String {
+        String(decoding: stdout, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var combinedErrorText: String {
+        if !stderr.isEmpty && !stdoutText.isEmpty && stderr != stdoutText {
+            return "\(stderr)\n\n\(stdoutText)"
+        }
+        return stderr.isEmpty ? stdoutText : stderr
+    }
+}
 
 enum AgyswCLI {
     static func binaryPath() -> String? {
         let selfPath = Bundle.main.executableURL?.resolvingSymlinksInPath().path
         if let bundledURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("agysw") {
             let bundled = bundledURL.resolvingSymlinksInPath().path
-            // Never allow recursive self-execution (e.g. case-insensitive filesystem collision).
+            // Never allow recursive self-execution (e.g. APFS case-insensitive collision).
             if FileManager.default.isExecutableFile(atPath: bundled),
                bundled.lowercased() != selfPath?.lowercased() {
                 return bundled
@@ -107,12 +128,16 @@ enum AgyswCLI {
         return nil
     }
 
-    static func run(_ args: [String]) -> (code: Int32, stdout: Data, stderr: String) {
+    static func run(_ args: [String]) -> CLIResult {
         guard let bin = binaryPath() else {
-            return (-1, Data(), "agysw CLI binary not found inside Agysw.app or PATH")
+            return CLIResult(code: -1, stdout: Data(), stderr: "agysw CLI binary not found inside Agysw.app or PATH")
         }
+        return runExecutable(bin, args: args)
+    }
+
+    static func runExecutable(_ path: String, args: [String]) -> CLIResult {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.executableURL = URL(fileURLWithPath: path)
         proc.arguments = args
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -121,12 +146,16 @@ enum AgyswCLI {
         do {
             try proc.run()
         } catch {
-            return (-1, Data(), error.localizedDescription)
+            return CLIResult(code: -1, stdout: Data(), stderr: error.localizedDescription)
         }
         let out = outPipe.fileHandleForReading.readDataToEndOfFile()
         let err = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
-        return (proc.terminationStatus, out, String(decoding: err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+        return CLIResult(
+            code: proc.terminationStatus,
+            stdout: out,
+            stderr: String(decoding: err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 }
 
@@ -135,50 +164,111 @@ enum AgyswCLI {
 @MainActor
 final class SwitcherStore: ObservableObject {
     @Published var state: StateSnapshot?
+    @Published var isLoading: Bool = true
+    @Published var loadError: String?
     @Published var busyText: String?
     @Published var flashText: String?
     @Published var updateInfo: UpdateInfo?
     @Published var hoveredID: String?
+    @Published var maxListHeight: CGFloat = 320
 
+    var isPresentingModal: Bool = false
     var onStatusChange: (() -> Void)?
+    var onLayoutNeedsUpdate: (() -> Void)?
 
-    var isZH: Bool { state?.lang == "zh" }
+    var isZH: Bool {
+        if let lang = state?.lang {
+            return lang == "zh"
+        }
+        return Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
+    }
+
     func t(_ en: String, _ zh: String) -> String { isZH ? zh : en }
 
+    private func notifyLayout() {
+        DispatchQueue.main.async { [weak self] in
+            self?.onLayoutNeedsUpdate?()
+        }
+    }
+
     func refresh() {
+        if state == nil {
+            isLoading = true
+            notifyLayout()
+        }
         Task.detached {
             let r = AgyswCLI.run(["state", "--json"])
-            let decoded = r.code == 0 ? try? JSONDecoder().decode(StateSnapshot.self, from: r.stdout) : nil
+            let decoded: StateSnapshot?
+            let errMsg: String?
+            if r.code != 0 {
+                decoded = nil
+                errMsg = r.stderr.isEmpty ? "agysw state exited with code \(r.code)" : r.stderr
+            } else {
+                do {
+                    decoded = try JSONDecoder().decode(StateSnapshot.self, from: r.stdout)
+                    errMsg = nil
+                } catch {
+                    decoded = nil
+                    errMsg = "Failed to parse state JSON: \(error.localizedDescription)"
+                }
+            }
             await MainActor.run {
+                self.isLoading = false
                 if let decoded {
                     self.state = decoded
+                    self.loadError = nil
                     self.onStatusChange?()
+                } else {
+                    self.loadError = errMsg
                 }
+                self.notifyLayout()
             }
         }
     }
 
     func setFlash(_ text: String) {
         flashText = text
+        notifyLayout()
         Task {
-            try? await Task.sleep(for: .seconds(2.5))
-            if self.flashText == text { self.flashText = nil }
+            try? await Task.sleep(for: .seconds(2.8))
+            if self.flashText == text {
+                self.flashText = nil
+                self.notifyLayout()
+            }
         }
     }
 
-    func switchTo(_ account: AccountModel) {
+    func switchTo(_ account: AccountModel, force: Bool = false) {
         guard busyText == nil else { return }
-        busyText = t("Switching account...", "正在切换账号...")
+        let alreadyActive = !force && account.id == state?.live_id
+        let mask = state?.settings.mask_emails ?? true
+        let label = account.label(mask: mask)
+
+        busyText = alreadyActive
+            ? t("Refreshing active account...", "正在刷新当前账号状态...")
+            : t("Switching account...", "正在切换账号...")
+        notifyLayout()
+
+        let acctID = account.id
+        let args = force ? ["use", acctID, "--force"] : ["use", acctID]
         Task.detached {
-            let r = AgyswCLI.run(["use", account.id])
+            let r = AgyswCLI.run(args)
             await MainActor.run {
                 self.busyText = nil
                 self.refresh()
                 if r.code == 0 {
-                    let mask = self.state?.settings.mask_emails ?? true
-                    self.setFlash(self.t("Switched to \(account.label(mask: mask))", "已切换至 \(account.label(mask: mask))"))
+                    if alreadyActive {
+                        self.setFlash(self.t("Already active · refreshed", "当前已是生效账号 · 已刷新"))
+                    } else if force {
+                        self.setFlash(self.t("Re-applied \(label)", "已重新应用 \(label)"))
+                    } else {
+                        self.setFlash(self.t("Switched to \(label)", "已切换至 \(label)"))
+                    }
                 } else {
-                    self.showError(self.t("Switch failed", "切换失败"), r.stderr)
+                    self.showError(
+                        self.t("Switch failed or partially completed", "切换失败或部分步骤未完成"),
+                        r.combinedErrorText
+                    )
                 }
             }
         }
@@ -187,6 +277,7 @@ final class SwitcherStore: ObservableObject {
     func captureLive() {
         guard busyText == nil else { return }
         busyText = t("Capturing...", "正在导入...")
+        notifyLayout()
         Task.detached {
             let r = AgyswCLI.run(["capture"])
             await MainActor.run {
@@ -195,53 +286,83 @@ final class SwitcherStore: ObservableObject {
                 if r.code == 0 {
                     self.setFlash(self.t("Account saved", "已导入当前账号"))
                 } else {
-                    self.showError(self.t("Capture failed", "导入失败"), r.stderr)
+                    self.showError(self.t("Capture failed", "导入失败"), r.combinedErrorText)
                 }
             }
         }
     }
 
     func addViaOfficialTerminal() {
-        let bin = (AgyswCLI.binaryPath() ?? "agysw").replacingOccurrences(of: "\"", with: "\\\"")
+        guard let rawBin = AgyswCLI.binaryPath() else {
+            showError(t("Cannot launch login", "无法启动登录"), t("Bundled agysw CLI not found.", "未找到内置的 agysw CLI。"))
+            return
+        }
+        let bin = rawBin.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application "Terminal"
             activate
             do script "\\"\(bin)\\" add"
         end tell
         """
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", script]
-        try? proc.run()
+        Task.detached {
+            let r = AgyswCLI.runExecutable("/usr/bin/osascript", args: ["-e", script])
+            if r.code != 0 {
+                await MainActor.run {
+                    self.showError(self.t("Failed to open Terminal", "无法打开终端"), r.combinedErrorText)
+                }
+            }
+        }
     }
 
     func setAlias(for account: AccountModel) {
         let mask = state?.settings.mask_emails ?? true
         let alert = NSAlert()
         alert.messageText = t("Set Account Alias", "设置账号别名")
-        alert.informativeText = t("Short name for \(account.displayEmail(mask: mask)) (empty to clear):", "为 \(account.displayEmail(mask: mask)) 设置简称（留空则清除）：")
+        alert.informativeText = t(
+            "Short name for \(account.displayEmail(mask: mask)) (empty to clear):",
+            "为 \(account.displayEmail(mask: mask)) 设置简称（留空则清除）："
+        )
         let field = NSTextField(string: account.alias ?? "")
         field.frame = NSRect(x: 0, y: 0, width: 250, height: 24)
         alert.accessoryView = field
         alert.addButton(withTitle: t("Save", "保存"))
         alert.addButton(withTitle: t("Cancel", "取消"))
+
+        isPresentingModal = true
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let resp = alert.runModal()
+        isPresentingModal = false
+        guard resp == .alertFirstButtonReturn else { return }
+
         let val = field.stringValue.trimmingCharacters(in: .whitespaces)
+        let acctID = account.id
+        let args = val.isEmpty ? ["alias", acctID, "--clear"] : ["alias", acctID, val]
         Task.detached {
-            let args = val.isEmpty ? ["alias", account.id, "--clear"] : ["alias", account.id, val]
-            _ = AgyswCLI.run(args)
-            await MainActor.run { self.refresh() }
+            let r = AgyswCLI.run(args)
+            await MainActor.run {
+                self.refresh()
+                if r.code == 0 {
+                    self.setFlash(val.isEmpty ? self.t("Alias cleared", "已清除别名") : self.t("Alias updated", "别名已更新"))
+                } else {
+                    self.showError(self.t("Failed to update alias", "设置别名失败"), r.combinedErrorText)
+                }
+            }
         }
     }
 
     func pin(_ account: AccountModel) {
+        let acctID = account.id
+        let mask = state?.settings.mask_emails ?? true
+        let label = account.label(mask: mask)
         Task.detached {
-            _ = AgyswCLI.run(["pin", account.id])
+            let r = AgyswCLI.run(["pin", acctID])
             await MainActor.run {
                 self.refresh()
-                let mask = self.state?.settings.mask_emails ?? true
-                self.setFlash(self.t("Pinned \(account.label(mask: mask))", "已锁定 \(account.label(mask: mask))"))
+                if r.code == 0 {
+                    self.setFlash(self.t("Pinned \(label)", "已锁定 \(label)"))
+                } else {
+                    self.showError(self.t("Failed to pin account", "锁定账号失败"), r.combinedErrorText)
+                }
             }
         }
     }
@@ -252,21 +373,42 @@ final class SwitcherStore: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = t("Remove \(label)?", "移除「\(label)」？")
-        alert.informativeText = t("Your active official Antigravity session will not be signed out.", "这不会登出官方客户端当前的会话。")
+        alert.informativeText = t(
+            "Your active official Antigravity session will not be signed out.",
+            "这不会登出官方客户端当前的会话。"
+        )
         alert.addButton(withTitle: t("Remove", "移除"))
         alert.addButton(withTitle: t("Cancel", "取消"))
+
+        isPresentingModal = true
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let resp = alert.runModal()
+        isPresentingModal = false
+        guard resp == .alertFirstButtonReturn else { return }
+
+        let acctID = account.id
         Task.detached {
-            _ = AgyswCLI.run(["rm", account.id])
-            await MainActor.run { self.refresh() }
+            let r = AgyswCLI.run(["rm", acctID])
+            await MainActor.run {
+                self.refresh()
+                if r.code == 0 {
+                    self.setFlash(self.t("Removed \(label)", "已移除 \(label)"))
+                } else {
+                    self.showError(self.t("Failed to remove account", "移除账号失败"), r.combinedErrorText)
+                }
+            }
         }
     }
 
     func setConfig(_ key: String, _ value: String) {
         Task.detached {
-            _ = AgyswCLI.run(["config", "set", key, value])
-            await MainActor.run { self.refresh() }
+            let r = AgyswCLI.run(["config", "set", key, value])
+            await MainActor.run {
+                self.refresh()
+                if r.code != 0 {
+                    self.showError(self.t("Failed to save setting", "保存设置失败"), r.combinedErrorText)
+                }
+            }
         }
     }
 
@@ -286,17 +428,22 @@ final class SwitcherStore: ObservableObject {
     func checkForUpdates(manual: Bool) {
         if manual {
             busyText = t("Checking GitHub Releases...", "正在检查 GitHub 新版本...")
+            notifyLayout()
         }
         Task.detached {
             let r = AgyswCLI.run(["update", "--check", "--json"])
             let info = r.code == 0 ? try? JSONDecoder().decode(UpdateInfo.self, from: r.stdout) : nil
             await MainActor.run {
-                if manual { self.busyText = nil }
+                if manual {
+                    self.busyText = nil
+                    self.notifyLayout()
+                }
                 guard let info else {
-                    if manual { self.showError(self.t("Update check failed", "检查更新失败"), r.stderr) }
+                    if manual { self.showError(self.t("Update check failed", "检查更新失败"), r.combinedErrorText) }
                     return
                 }
                 self.updateInfo = info
+                self.notifyLayout()
                 if !info.available {
                     if manual {
                         self.setFlash(self.t("Up to date (v\(info.current_version))", "已是最新版本 (v\(info.current_version))"))
@@ -319,10 +466,15 @@ final class SwitcherStore: ObservableObject {
         )
         alert.addButton(withTitle: t("Update Now", "立即更新"))
         alert.addButton(withTitle: t("Later", "稍后"))
+
+        isPresentingModal = true
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let resp = alert.runModal()
+        isPresentingModal = false
+        guard resp == .alertFirstButtonReturn else { return }
 
         busyText = t("Updating to v\(info.latest_version)...", "正在无感更新至 v\(info.latest_version)...")
+        notifyLayout()
         let bundleURL = Bundle.main.bundleURL
         let isAppBundle = bundleURL.pathExtension == "app"
 
@@ -337,16 +489,18 @@ final class SwitcherStore: ObservableObject {
                     let r = AgyswCLI.run(["update", "--yes"])
                     await MainActor.run {
                         self.busyText = nil
+                        self.notifyLayout()
                         if r.code == 0 {
                             self.setFlash(self.t("Updated to v\(info.latest_version)", "已更新至 v\(info.latest_version)"))
                         } else {
-                            self.showError(self.t("Update failed", "更新失败"), r.stderr)
+                            self.showError(self.t("Update failed", "更新失败"), r.combinedErrorText)
                         }
                     }
                 }
             } catch {
                 await MainActor.run {
                     self.busyText = nil
+                    self.notifyLayout()
                     self.showError(self.t("Update failed", "更新失败"), error.localizedDescription)
                 }
             }
@@ -354,6 +508,13 @@ final class SwitcherStore: ObservableObject {
     }
 
     nonisolated static func updateMacAppBundle(tag: String, version: String, currentBundle: URL) async throws {
+        let parentDir = currentBundle.deletingLastPathComponent().path
+        guard FileManager.default.isWritableFile(atPath: parentDir) else {
+            throw NSError(domain: "agysw", code: 10, userInfo: [
+                NSLocalizedDescriptionKey: "Cannot write to \(parentDir). Move Agysw.app to a writable Applications folder or update manually."
+            ])
+        }
+
         let base = "https://github.com/aoxzh/agysw/releases/download/\(tag)/"
         let zipName = "Agysw-\(version)-macos-universal.zip"
         guard let sumURL = URL(string: base + "SHA256SUMS.txt"),
@@ -361,7 +522,10 @@ final class SwitcherStore: ObservableObject {
             throw NSError(domain: "agysw", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid GitHub Release URL"])
         }
 
-        let (sumData, _) = try await URLSession.shared.data(from: sumURL)
+        let (sumData, sumResp) = try await URLSession.shared.data(from: sumURL)
+        if let http = sumResp as? HTTPURLResponse, http.statusCode != 200 {
+            throw NSError(domain: "agysw", code: 11, userInfo: [NSLocalizedDescriptionKey: "Failed to download SHA256SUMS.txt (HTTP \(http.statusCode))"])
+        }
         let sumText = String(decoding: sumData, as: UTF8.self)
         var expectedHash: String?
         for line in sumText.split(separator: "\n") {
@@ -375,7 +539,10 @@ final class SwitcherStore: ObservableObject {
             throw NSError(domain: "agysw", code: 2, userInfo: [NSLocalizedDescriptionKey: "Missing SHA-256 entry for \(zipName)"])
         }
 
-        let (zipData, _) = try await URLSession.shared.data(from: zipURL)
+        let (zipData, zipResp) = try await URLSession.shared.data(from: zipURL)
+        if let http = zipResp as? HTTPURLResponse, http.statusCode != 200 {
+            throw NSError(domain: "agysw", code: 12, userInfo: [NSLocalizedDescriptionKey: "Failed to download \(zipName) (HTTP \(http.statusCode))"])
+        }
         let actualHash = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
         guard actualHash == expectedHash else {
             throw NSError(domain: "agysw", code: 3, userInfo: [NSLocalizedDescriptionKey: "SHA-256 verification failed"])
@@ -383,30 +550,72 @@ final class SwitcherStore: ObservableObject {
 
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("agysw-upd-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        var handoffStarted = false
+        defer {
+            if !handoffStarted {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+        }
+
         let zipFile = tmp.appendingPathComponent(zipName)
         try zipData.write(to: zipFile)
 
-        let unzip = Process()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        unzip.arguments = ["-x", "-k", zipFile.path, tmp.path]
-        try unzip.run()
-        unzip.waitUntilExit()
-
-        let newApp = tmp.appendingPathComponent("Agysw.app")
-        guard FileManager.default.fileExists(atPath: newApp.path) else {
-            throw NSError(domain: "agysw", code: 4, userInfo: [NSLocalizedDescriptionKey: "Agysw.app not found in archive"])
+        let unzipRes = AgyswCLI.runExecutable("/usr/bin/ditto", args: ["-x", "-k", zipFile.path, tmp.path])
+        guard unzipRes.code == 0 else {
+            throw NSError(domain: "agysw", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "Failed to extract update archive: \(unzipRes.combinedErrorText)"
+            ])
         }
 
-        // Detached shell swaps the .app atomically after this process exits and relaunches seamlessly.
+        let newApp = tmp.appendingPathComponent("Agysw.app")
+        let newTrayBin = newApp.appendingPathComponent("Contents/MacOS/agysw-tray")
+        let newCLIBin = newApp.appendingPathComponent("Contents/MacOS/agysw")
+        guard FileManager.default.fileExists(atPath: newApp.path),
+              FileManager.default.isExecutableFile(atPath: newTrayBin.path),
+              FileManager.default.isExecutableFile(atPath: newCLIBin.path) else {
+            throw NSError(domain: "agysw", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "Extracted Agysw.app is incomplete (missing agysw-tray or agysw binary)"
+            ])
+        }
+
+        // Verify the extracted CLI runs cleanly before touching the installed app bundle.
+        let verRes = AgyswCLI.runExecutable(newCLIBin.path, args: ["--version"])
+        guard verRes.code == 0 && verRes.stdoutText.hasPrefix("agysw ") else {
+            throw NSError(domain: "agysw", code: 6, userInfo: [
+                NSLocalizedDescriptionKey: "Extracted Agysw.app failed integrity check: \(verRes.combinedErrorText)"
+            ])
+        }
+
+        // Rollback-capable atomic replacement: move old bundle to backup, move verified new bundle in,
+        // launch new bundle, and restore backup if either move or launch fails.
         let pid = ProcessInfo.processInfo.processIdentifier
         let dst = currentBundle.path.replacingOccurrences(of: "'", with: "'\\''")
         let src = newApp.path.replacingOccurrences(of: "'", with: "'\\''")
         let tmpEsc = tmp.path.replacingOccurrences(of: "'", with: "'\\''")
-        let script = "while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done; rm -rf '\(dst)' && mv '\(src)' '\(dst)' && open -n '\(dst)'; rm -rf '\(tmpEsc)'"
+        let script = """
+        i=0; while kill -0 \(pid) 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+        BACKUP='\(dst)'.old.$$
+        if mv '\(dst)' "$BACKUP"; then
+          if mv '\(src)' '\(dst)'; then
+            if open -n '\(dst)'; then
+              rm -rf "$BACKUP"
+            else
+              rm -rf '\(dst)'
+              mv "$BACKUP" '\(dst)'
+              open -n '\(dst)'
+            fi
+          else
+            mv "$BACKUP" '\(dst)'
+            open -n '\(dst)'
+          fi
+        fi
+        rm -rf '\(tmpEsc)'
+        """
         let swapper = Process()
         swapper.executableURL = URL(fileURLWithPath: "/bin/sh")
         swapper.arguments = ["-c", script]
         try swapper.run()
+        handoffStarted = true
     }
 
     func showError(_ title: String, _ msg: String) {
@@ -414,8 +623,10 @@ final class SwitcherStore: ObservableObject {
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = msg.isEmpty ? t("Unknown error", "未知错误") : msg
+        isPresentingModal = true
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+        isPresentingModal = false
     }
 }
 
@@ -452,14 +663,14 @@ struct FlyoutView: View {
                     Image(nsImage: img)
                         .resizable()
                         .frame(width: 34, height: 34)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(store.t("Antigravity Accounts", "Antigravity 账号切换"))
                         .font(.system(size: 14, weight: .semibold))
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(store.busyText != nil ? Color.blue : ((s?.desktop_running ?? false) ? Color.green : Color.secondary.opacity(0.6)))
+                            .fill(statusDotColor)
                             .frame(width: 7, height: 7)
                         Text(subtitleText)
                             .font(.system(size: 11))
@@ -493,7 +704,18 @@ struct FlyoutView: View {
                         Toggle(store.t("Open at Login", "开机自动启动"), isOn: Binding(
                             get: { SMAppService.mainApp.status == .enabled },
                             set: { enable in
-                                try? enable ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                                do {
+                                    if enable {
+                                        try SMAppService.mainApp.register()
+                                    } else {
+                                        try SMAppService.mainApp.unregister()
+                                    }
+                                } catch {
+                                    store.showError(
+                                        store.t("Login item update failed", "开机自启设置失败"),
+                                        error.localizedDescription
+                                    )
+                                }
                             }
                         ))
                     }
@@ -510,7 +732,7 @@ struct FlyoutView: View {
                     }
                     Divider()
                     Button(updateMenuLabel) { store.checkForUpdates(manual: true) }
-                    Text("agysw v\(s?.version ?? "0.2.0")")
+                    Text("agysw v\(s?.version ?? bundledVersionString())")
                     Divider()
                     Button(store.t("Quit Agysw", "退出 Agysw")) { NSApp.terminate(nil) }
                 } label: {
@@ -523,8 +745,66 @@ struct FlyoutView: View {
                 .frame(width: 26, height: 26)
             }
 
-            // Accounts
-            if accounts.isEmpty {
+            // Inline error banner when a refresh fails after state was previously loaded
+            if let err = store.loadError, s != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.system(size: 12))
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button(store.t("Retry", "重试")) { store.refresh() }
+                        .font(.system(size: 11, weight: .semibold))
+                        .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.orange.opacity(0.12)))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+            }
+
+            // Accounts / Loading / Load Error / Empty states
+            if store.isLoading && s == nil {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(store.t("Loading saved accounts...", "正在读取账号状态..."))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 22)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
+            } else if let err = store.loadError, s == nil {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.orange)
+                    Text(store.t("Failed to load account state", "读取账号状态失败"))
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                    Button { store.refresh() } label: {
+                        Text(store.t("Retry", "重试"))
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.accentColor.opacity(0.18)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 12)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.orange.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.orange.opacity(0.3), lineWidth: 1))
+            } else if accounts.isEmpty {
                 VStack(spacing: 4) {
                     Text(store.t("No saved accounts yet", "暂无已保存账号"))
                         .font(.system(size: 13, weight: .semibold))
@@ -536,13 +816,33 @@ struct FlyoutView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 18)
                 .padding(.horizontal, 12)
-                .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
-            } else {
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.05)))
+            } else if accounts.count <= 5 {
                 VStack(spacing: 8) {
                     ForEach(accounts) { acc in
-                        accountCard(acc, active: acc.id == s?.live_id, pinned: (s?.settings.keep_pinned ?? false) && acc.id == s?.pinned_id, mask: mask)
+                        accountCard(
+                            acc,
+                            active: acc.id == s?.live_id,
+                            pinned: (s?.settings.keep_pinned ?? false) && acc.id == s?.pinned_id,
+                            mask: mask
+                        )
                     }
                 }
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(spacing: 8) {
+                        ForEach(accounts) { acc in
+                            accountCard(
+                                acc,
+                                active: acc.id == s?.live_id,
+                                pinned: (s?.settings.keep_pinned ?? false) && acc.id == s?.pinned_id,
+                                mask: mask
+                            )
+                        }
+                    }
+                    .padding(.trailing, 2)
+                }
+                .frame(height: store.maxListHeight)
             }
 
             // Unregistered live account banner
@@ -553,7 +853,7 @@ struct FlyoutView: View {
                         .font(.system(size: 12, weight: .medium))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 9)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(Color.accentColor.opacity(0.14)))
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.accentColor.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
             }
@@ -566,15 +866,15 @@ struct FlyoutView: View {
                         .foregroundStyle(Color.green)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(Color.green.opacity(0.14)))
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.green.opacity(0.45), lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.green.opacity(0.14)))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.green.opacity(0.45), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
 
             Divider()
 
-            // Footer buttons
+            // Footer buttons (always pinned visible even when account list scrolls)
             HStack(spacing: 8) {
                 Button { store.addViaOfficialTerminal() } label: {
                     Text(store.t("+ Add Account", "+ 添加新账号"))
@@ -582,7 +882,7 @@ struct FlyoutView: View {
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(Color.accentColor))
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.accentColor))
                 }
                 .buttonStyle(.plain)
 
@@ -591,8 +891,8 @@ struct FlyoutView: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .frame(width: 92)
                         .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.07)))
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.14), lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.07)))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.primary.opacity(0.14), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
             }
@@ -603,7 +903,18 @@ struct FlyoutView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
         }
         .padding(16)
-        .frame(width: 344)
+        .frame(width: MenuBarPanelController.panelWidth)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+    }
+
+    private var statusDotColor: Color {
+        if store.busyText != nil { return .blue }
+        if store.loadError != nil { return .orange }
+        if store.flashText != nil { return .green }
+        return (store.state?.desktop_running ?? false) ? .green : Color.secondary.opacity(0.6)
     }
 
     private func accountCard(_ acc: AccountModel, active: Bool, pinned: Bool, mask: Bool) -> some View {
@@ -612,7 +923,7 @@ struct FlyoutView: View {
         let secondary = acc.alias?.isEmpty == false ? acc.displayEmail(mask: mask) :
             (acc.auth_method == "gcp" ? store.t("GCP PayGo · \(acc.project_id ?? "")", "GCP 按量 · \(acc.project_id ?? "")") : store.t("Personal · Keychain", "个人账号 · 钥匙串"))
 
-        return Button { store.switchTo(acc) } label: {
+        return Button { store.switchTo(acc, force: false) } label: {
             HStack(spacing: 11) {
                 ZStack {
                     Circle().fill(gradientFor(acc.id + acc.email))
@@ -658,18 +969,25 @@ struct FlyoutView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(
-                RoundedRectangle(cornerRadius: 11)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .fill(active ? Color.accentColor.opacity(0.12) : (hovered ? Color.primary.opacity(0.08) : Color.primary.opacity(0.04)))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 11)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .stroke(active ? Color.accentColor : Color.primary.opacity(0.10), lineWidth: active ? 1.4 : 1)
             )
         }
         .buttonStyle(.plain)
-        .onHover { inside in store.hoveredID = inside ? acc.id : (store.hoveredID == acc.id ? nil : store.hoveredID) }
+        .onHover { inside in
+            store.hoveredID = inside ? acc.id : (store.hoveredID == acc.id ? nil : store.hoveredID)
+        }
         .contextMenu {
-            Button(store.t("Switch to this account", "切换到此账号")) { store.switchTo(acc) }
+            if active {
+                Button(store.t("Refresh active snapshot", "刷新当前账号状态")) { store.switchTo(acc, force: false) }
+                Button(store.t("Re-apply saved credentials", "强制重新应用凭据")) { store.switchTo(acc, force: true) }
+            } else {
+                Button(store.t("Switch to this account", "切换到此账号")) { store.switchTo(acc, force: false) }
+            }
             Button(store.t("Set alias...", "设置别名...")) { store.setAlias(for: acc) }
             Button(store.t("Pin this account", "锁定此账号")) { store.pin(acc) }
             Divider()
@@ -680,9 +998,16 @@ struct FlyoutView: View {
     private var subtitleText: String {
         if let b = store.busyText { return b }
         if let f = store.flashText { return f }
+        if store.isLoading && store.state == nil { return store.t("Loading...", "正在加载...") }
+        if store.loadError != nil && store.state == nil { return store.t("State unavailable", "状态读取失败") }
         let n = store.state?.accounts.count ?? 0
         let cnt = store.t(n == 1 ? "1 account" : "\(n) accounts", "\(n) 个账号")
-        let desk = (store.state?.desktop_running ?? false) ? store.t("Desktop running", "桌面端运行中") : store.t("Desktop stopped", "桌面端未运行")
+        let desk: String
+        if store.state?.desktop_installed == false {
+            desk = store.t("CLI mode", "CLI 模式")
+        } else {
+            desk = (store.state?.desktop_running ?? false) ? store.t("Desktop running", "桌面端运行中") : store.t("Desktop stopped", "桌面端未运行")
+        }
         return "\(cnt) · \(desk)"
     }
 
@@ -694,32 +1019,289 @@ struct FlyoutView: View {
     }
 }
 
+// MARK: - Magpie-Style Borderless Non-Activating Menu Bar Panel
+
+@MainActor
+final class FloatingMenuBarPanel: NSPanel {
+    var onCancel: (() -> Void)?
+
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        isMovableByWindowBackground = false
+        animationBehavior = .utilityWindow
+    }
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Escape
+            onCancel?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+@MainActor
+final class MenuBarPanelController {
+    nonisolated static let panelWidth: CGFloat = 344
+    static let menuBarGap: CGFloat = 5
+    static let edgeMargin: CGFloat = 8
+    static let maxPanelHeightCap: CGFloat = 560
+
+    private let store: SwitcherStore
+    private let panel: FloatingMenuBarPanel
+    private let hostingController: NSHostingController<FlyoutView>
+    private weak var anchorButton: NSStatusBarButton?
+    private var globalClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var anchoredTopY: CGFloat?
+
+    var isVisible: Bool { panel.isVisible }
+
+    init(store: SwitcherStore) {
+        self.store = store
+        self.hostingController = NSHostingController(rootView: FlyoutView(store: store))
+        self.panel = FloatingMenuBarPanel(contentRect: NSRect(x: 0, y: 0, width: Self.panelWidth, height: 240))
+
+        let effectView = NSVisualEffectView(frame: panel.contentView?.bounds ?? .zero)
+        effectView.material = .popover
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.autoresizingMask = [.width, .height]
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 14
+        effectView.layer?.masksToBounds = true
+
+        let hostedView = hostingController.view
+        hostedView.translatesAutoresizingMaskIntoConstraints = false
+        hostedView.wantsLayer = true
+        hostedView.layer?.backgroundColor = NSColor.clear.cgColor
+        effectView.addSubview(hostedView)
+        NSLayoutConstraint.activate([
+            hostedView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
+            hostedView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
+            hostedView.topAnchor.constraint(equalTo: effectView.topAnchor),
+            hostedView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
+        ])
+
+        panel.contentView = effectView
+        panel.onCancel = { [weak self] in
+            self?.hide()
+        }
+    }
+
+    func toggle(relativeTo button: NSStatusBarButton) {
+        if panel.isVisible {
+            hide()
+        } else {
+            show(relativeTo: button)
+        }
+    }
+
+    func show(relativeTo button: NSStatusBarButton) {
+        anchorButton = button
+        guard let btnWindow = button.window else { return }
+        let btnRectInWindow = button.convert(button.bounds, to: nil)
+        let btnRectOnScreen = btnWindow.convertToScreen(btnRectInWindow)
+
+        let screen = btnWindow.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(btnRectOnScreen) })
+            ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let fullFrame = screen?.frame ?? visible
+
+        // Place panel snugly below the menu bar status item (5 pt gap), falling back cleanly
+        // when auto-hide menu bar or fullscreen spaces report edge coordinates.
+        var topY = btnRectOnScreen.minY - Self.menuBarGap
+        if topY <= visible.minY + 120 || topY > fullFrame.maxY {
+            topY = visible.maxY - Self.menuBarGap
+        }
+
+        let maxPanelH = min(Self.maxPanelHeightCap, max(240, topY - (visible.minY + Self.edgeMargin)))
+        updateMaxListHeight(forMaxPanelHeight: maxPanelH)
+
+        let panelH = measureHeight(maxHeight: maxPanelH)
+        let panelW = Self.panelWidth
+
+        var originX = round(btnRectOnScreen.midX - panelW / 2)
+        let minX = visible.minX + Self.edgeMargin
+        let maxX = visible.maxX - panelW - Self.edgeMargin
+        originX = max(minX, min(originX, maxX))
+
+        let originY = max(visible.minY + Self.edgeMargin, round(topY - panelH))
+        let frame = NSRect(x: originX, y: originY, width: panelW, height: panelH)
+        anchoredTopY = frame.maxY
+
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        panel.invalidateShadow()
+
+        installMonitors()
+        store.refresh()
+    }
+
+    func hide() {
+        removeMonitors()
+        anchoredTopY = nil
+        if panel.isVisible {
+            panel.orderOut(nil)
+        }
+    }
+
+    func resizePreservingTopEdge() {
+        guard panel.isVisible else { return }
+        let screen = panel.screen ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let topY = anchoredTopY ?? panel.frame.maxY
+        let maxPanelH = min(Self.maxPanelHeightCap, max(240, topY - (visible.minY + Self.edgeMargin)))
+        updateMaxListHeight(forMaxPanelHeight: maxPanelH)
+
+        let newH = measureHeight(maxHeight: maxPanelH)
+        guard abs(newH - panel.frame.height) >= 0.5 else { return }
+
+        let newY = max(visible.minY + Self.edgeMargin, round(topY - newH))
+        var originX = panel.frame.minX
+        let minX = visible.minX + Self.edgeMargin
+        let maxX = visible.maxX - Self.panelWidth - Self.edgeMargin
+        originX = max(minX, min(originX, maxX))
+
+        let newFrame = NSRect(x: originX, y: newY, width: Self.panelWidth, height: newH)
+        panel.setFrame(newFrame, display: true, animate: false)
+        panel.invalidateShadow()
+    }
+
+    private func updateMaxListHeight(forMaxPanelHeight maxPanelH: CGFloat) {
+        let target = max(180, min(320, maxPanelH - 220))
+        if abs(store.maxListHeight - target) > 1 {
+            store.maxListHeight = target
+        }
+    }
+
+    private func measureHeight(maxHeight: CGFloat) -> CGFloat {
+        hostingController.view.layoutSubtreeIfNeeded()
+        let fit = hostingController.sizeThatFits(in: NSSize(width: Self.panelWidth, height: maxHeight))
+        return min(maxHeight, max(160, ceil(fit.height)))
+    }
+
+    private func statusButtonScreenRect() -> NSRect? {
+        guard let btn = anchorButton, let win = btn.window else { return nil }
+        return win.convertToScreen(btn.convert(btn.bounds, to: nil))
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.panel.isVisible, !self.store.isPresentingModal else { return }
+                let pt = NSEvent.mouseLocation
+                if let btnRect = self.statusButtonScreenRect(), btnRect.contains(pt) {
+                    return
+                }
+                if NSApp.windows.contains(where: { $0.isVisible && $0.frame.contains(pt) }) {
+                    return
+                }
+                self.hide()
+            }
+        }
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.keyCode == 53, let self, self.panel.isVisible, !self.store.isPresentingModal {
+                    self.hide()
+                    return nil
+                }
+                return event
+            }
+        }
+    }
+
+    private func removeMonitors() {
+        if let m = globalClickMonitor {
+            NSEvent.removeMonitor(m)
+            globalClickMonitor = nil
+        }
+        if let m = localKeyMonitor {
+            NSEvent.removeMonitor(m)
+            localKeyMonitor = nil
+        }
+    }
+}
+
+// MARK: - Monochrome Template Menu Bar Icon
+
+func makeMenuBarTemplateIcon() -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let img = NSImage(size: size, flipped: false) { _ in
+        NSColor.black.setStroke()
+        NSColor.black.setFill()
+
+        // Stylized Antigravity "A" chevron
+        let aPath = NSBezierPath()
+        aPath.lineWidth = 1.75
+        aPath.lineCapStyle = .round
+        aPath.lineJoinStyle = .round
+        aPath.move(to: NSPoint(x: 4.2, y: 4.0))
+        aPath.line(to: NSPoint(x: 9.0, y: 14.5))
+        aPath.line(to: NSPoint(x: 13.8, y: 4.0))
+        aPath.stroke()
+
+        // Inner orbital crossbar / switch swoop
+        let bar = NSBezierPath()
+        bar.lineWidth = 1.55
+        bar.lineCapStyle = .round
+        bar.move(to: NSPoint(x: 5.5, y: 7.4))
+        bar.curve(to: NSPoint(x: 13.6, y: 9.6), controlPoint1: NSPoint(x: 8.2, y: 6.2), controlPoint2: NSPoint(x: 11.4, y: 7.4))
+        bar.stroke()
+
+        // Subtle switch dot accent at apex
+        let dot = NSBezierPath(ovalIn: NSRect(x: 13.4, y: 12.2, width: 2.5, height: 2.5))
+        dot.fill()
+
+        return true
+    }
+    img.isTemplate = true
+    return img
+}
+
 // MARK: - AppDelegate
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
     private let store = SwitcherStore()
+    private var panelController: MenuBarPanelController!
     private var watchTimer: Timer?
     private var updateTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
-            if let iconPath = Bundle.main.path(forResource: "icon", ofType: "png"),
-               let img = NSImage(contentsOfFile: iconPath) {
-                img.size = NSSize(width: 18, height: 18)
-                btn.image = img
-            } else {
-                btn.title = "A"
-            }
+            btn.image = makeMenuBarTemplateIcon()
+            btn.imagePosition = .imageOnly
             btn.target = self
-            btn.action = #selector(togglePopover(_:))
+            btn.action = #selector(togglePanel(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: FlyoutView(store: store))
+        panelController = MenuBarPanelController(store: store)
 
         store.onStatusChange = { [weak self] in
             guard let self, let s = self.store.state else { return }
@@ -727,6 +1309,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let email = s.live_email.isEmpty ? self.store.t("Not signed in", "未登录") : (mask ? maskEmail(s.live_email) : s.live_email)
             self.statusItem.button?.toolTip = "Antigravity · \(email)"
         }
+        store.onLayoutNeedsUpdate = { [weak self] in
+            self?.panelController.resizePreservingTopEdge()
+        }
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.panelController.hide()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.panelController.hide()
+            }
+        }
+
         store.refresh()
 
         watchTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
@@ -741,22 +1346,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func togglePopover(_ sender: AnyObject?) {
+    @objc private func togglePanel(_ sender: AnyObject?) {
         guard let btn = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(sender)
-        } else {
-            store.refresh()
-            popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        panelController.toggle(relativeTo: btn)
     }
 }
 
-// Single-instance advisory lock so duplicate menu bar icons can never spawn.
+// Single-instance advisory lock with O_CLOEXEC so child processes never inherit the lock FD.
 func acquireSingleInstanceLock() -> Int32 {
     let lockPath = "/tmp/agysw-tray-\(getuid()).lock"
-    let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
+    let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     if fd < 0 { return -1 }
     if flock(fd, LOCK_EX | LOCK_NB) != 0 {
         close(fd)

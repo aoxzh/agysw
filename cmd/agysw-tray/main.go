@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -22,14 +23,15 @@ import (
 	"agysw/internal/updater"
 )
 
-// version is overridden at build time via -ldflags "-X main.version=0.2.1".
-var version = "0.2.1"
+// version is overridden at build time via -ldflags "-X main.version=0.2.2".
+var version = "0.2.2"
 
 const (
 	wmApp         = 0x8000
 	wmTrayIcon    = wmApp + 1
 	wmShowBalloon = wmApp + 2
 	wmRefreshTray = wmApp + 3
+	wmQuitApp     = wmApp + 4
 	wmNull        = 0x0000
 	wmLButtonUp   = 0x0202
 	wmRButtonUp   = 0x0205
@@ -80,10 +82,11 @@ const (
 	cmdQuit           = 4099
 
 	// Account card context menu commands
-	cmdCardSwitch = 5001
-	cmdCardAlias  = 5002
-	cmdCardPin    = 5003
-	cmdCardRemove = 5004
+	cmdCardSwitch      = 5001
+	cmdCardForceSwitch = 5005
+	cmdCardAlias       = 5002
+	cmdCardPin         = 5003
+	cmdCardRemove      = 5004
 )
 
 var (
@@ -178,6 +181,7 @@ type trayApp struct {
 	watchStop        chan struct{}
 
 	mu          sync.Mutex
+	hMutex      uintptr
 	busyText    string
 	flashText   string
 	balloon     *balloonMsg
@@ -204,46 +208,72 @@ func main() {
 	}
 
 	if self, err := os.Executable(); err == nil {
-		updater.CleanupOld(filepath.Dir(self))
+		dir := filepath.Dir(self)
+		updater.CleanupOld(dir)
+		if postUpdate {
+			// Outgoing pre-update process may still be finishing exit for a moment; retry cleanup cleanly.
+			go func(d string) {
+				for i := 0; i < 24; i++ {
+					time.Sleep(250 * time.Millisecond)
+					updater.CleanupOld(d)
+					if _, statErr := os.Stat(filepath.Join(d, "agysw-tray.exe.old")); os.IsNotExist(statErr) {
+						return
+					}
+				}
+			}(dir)
+		}
 	}
 
 	runtime.LockOSThread()
 	enablePerMonitorDPIAwareness()
 
-	mutexName, _ := syscall.UTF16PtrFromString(`Local\agysw-tray-singleton`)
-	var hMutex uintptr
-	attempts := 1
-	if postUpdate {
-		attempts = 40 // wait up to ~6s for outgoing pre-update tray instance to release mutex
-	}
-	for i := 0; i < attempts; i++ {
-		var lastErr error
-		hMutex, _, lastErr = procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
-		if hMutex != 0 && lastErr != syscall.Errno(errorAlreadyExists) {
-			break
-		}
-		if hMutex != 0 {
-			syscall.CloseHandle(syscall.Handle(hMutex))
-			hMutex = 0
-		}
-		if i+1 < attempts {
-			time.Sleep(150 * time.Millisecond)
-		}
-	}
+	hMutex := acquireTrayMutex(postUpdate)
 	if hMutex == 0 {
 		return
 	}
-	defer syscall.CloseHandle(syscall.Handle(hMutex))
 
 	enableWindowsDarkMenus()
 
 	app = &trayApp{
 		st:          store.NewDefault(),
 		watchStop:   make(chan struct{}),
+		hMutex:      hMutex,
 		postUpdated: postUpdate,
 	}
+	defer app.releaseSingletonMutex()
 	if err := app.run(); err != nil {
 		os.Exit(1)
+	}
+}
+
+func acquireTrayMutex(waitForHandoff bool) uintptr {
+	mutexName, _ := syscall.UTF16PtrFromString(`Local\agysw-tray-singleton`)
+	attempts := 1
+	if waitForHandoff {
+		attempts = 60 // wait up to ~9s if outgoing pre-update tray instance is still winding down
+	}
+	for i := 0; i < attempts; i++ {
+		h, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
+		if h != 0 && lastErr != syscall.Errno(errorAlreadyExists) {
+			return h
+		}
+		if h != 0 {
+			syscall.CloseHandle(syscall.Handle(h))
+		}
+		if i+1 < attempts {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	return 0
+}
+
+func (a *trayApp) releaseSingletonMutex() {
+	a.mu.Lock()
+	h := a.hMutex
+	a.hMutex = 0
+	a.mu.Unlock()
+	if h != 0 {
+		syscall.CloseHandle(syscall.Handle(h))
 	}
 }
 
@@ -406,6 +436,14 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmShowBalloon:
 		app.flushBalloon()
 		return 0
+	case wmQuitApp:
+		if app.panel != nil {
+			app.panel.hide()
+		}
+		app.removeTrayIcon()
+		procDestroyWindow.Call(hwnd)
+		procPostQuitMessage.Call(0)
+		return 0
 	case wmDestroy:
 		procPostQuitMessage.Call(0)
 		return 0
@@ -435,7 +473,7 @@ func (a *trayApp) removeTrayIcon() {
 }
 
 func (a *trayApp) buildPanelModel() panelModel {
-	cfg, _ := a.st.LoadConfig()
+	cfg, cfgErr := a.st.LoadConfig()
 	lang := i18n.Resolve(cfg.Settings.Language)
 	live, liveErr := a.st.ReadLiveState()
 
@@ -448,6 +486,11 @@ func (a *trayApp) buildPanelModel() panelModel {
 		updVer = a.updateInfo.LatestVersion
 	}
 	a.mu.Unlock()
+
+	var loadErrStr string
+	if cfgErr != nil {
+		loadErrStr = cfgErr.Error()
+	}
 
 	var liveID, liveEmail string
 	liveUnknown := false
@@ -485,6 +528,7 @@ func (a *trayApp) buildPanelModel() panelModel {
 		DesktopInstalled: deskInstalled,
 		DesktopRunning:   deskRunning,
 		UpdateVersion:    updVer,
+		LoadError:        loadErrStr,
 		BusyText:         busyTxt,
 		FlashText:        flashTxt,
 	}
@@ -516,7 +560,14 @@ func (a *trayApp) refreshTrayVisuals() {
 		tip = "Antigravity · " + label
 	}
 	if a.busy.Load() {
-		tip = i18n.Pick(lang, "Antigravity · Switching account...", "Antigravity · 正在切换账号...")
+		a.mu.Lock()
+		bt := a.busyText
+		a.mu.Unlock()
+		if bt != "" {
+			tip = "Antigravity · " + bt
+		} else {
+			tip = i18n.Pick(lang, "Antigravity · Working...", "Antigravity · 正在处理...")
+		}
 	}
 
 	var nid notifyIconDataW
@@ -623,7 +674,7 @@ func (a *trayApp) handlePanelClick(kind hitKind, index int) {
 		}
 		a.mu.Unlock()
 		if valid {
-			a.asyncSwitch(acc)
+			a.asyncSwitch(acc, false)
 		}
 	case hitCaptureUnknown, hitCaptureBtn:
 		a.doCaptureLive()
@@ -668,7 +719,7 @@ func (a *trayApp) showOptionsMenu() {
 	appendMenuItem(hMenu, mfString|mfDisabled|mfGrayed, 0, "agysw v"+version)
 	appendMenuItem(hMenu, mfString, cmdQuit, i18n.Pick(lang, "Quit agysw", "退出 agysw"))
 
-	a.panel.suppressDismiss = true
+	a.panel.suppressDismiss.Store(true)
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	procSetForegroundWindow.Call(a.panel.hwnd)
@@ -678,7 +729,7 @@ func (a *trayApp) showOptionsMenu() {
 		uintptr(pt.X), uintptr(pt.Y),
 		0, a.panel.hwnd, 0,
 	)
-	a.panel.suppressDismiss = false
+	a.panel.suppressDismiss.Store(false)
 	if cmdID != 0 {
 		a.handleMenuCommand(int(cmdID))
 	}
@@ -694,19 +745,27 @@ func (a *trayApp) showAccountContextMenu(index int) {
 	a.mu.Unlock()
 
 	lang := a.currentLang()
+	live, liveErr := a.st.ReadLiveState()
+	isActive := liveErr == nil && live != nil && live.Identity.AccountID == acc.ID
+
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
 		return
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	appendMenuItem(hMenu, mfString, cmdCardSwitch, i18n.Pick(lang, "Switch to this account", "切换到此账号"))
+	if isActive {
+		appendMenuItem(hMenu, mfString, cmdCardSwitch, i18n.Pick(lang, "Refresh active snapshot", "刷新当前账号状态"))
+		appendMenuItem(hMenu, mfString, cmdCardForceSwitch, i18n.Pick(lang, "Re-apply saved credentials", "强制重新应用凭据"))
+	} else {
+		appendMenuItem(hMenu, mfString, cmdCardSwitch, i18n.Pick(lang, "Switch to this account", "切换到此账号"))
+	}
 	appendMenuItem(hMenu, mfString, cmdCardAlias, i18n.Pick(lang, "Set alias...", "设置别名..."))
 	appendMenuItem(hMenu, mfString, cmdCardPin, i18n.Pick(lang, "Pin this account", "锁定此账号"))
 	appendMenuSeparator(hMenu)
 	appendMenuItem(hMenu, mfString, cmdCardRemove, i18n.Pick(lang, "Remove from agysw...", "从 agysw 移除..."))
 
-	a.panel.suppressDismiss = true
+	a.panel.suppressDismiss.Store(true)
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	procSetForegroundWindow.Call(a.panel.hwnd)
@@ -716,15 +775,19 @@ func (a *trayApp) showAccountContextMenu(index int) {
 		uintptr(pt.X), uintptr(pt.Y),
 		0, a.panel.hwnd, 0,
 	)
-	a.panel.suppressDismiss = false
+	a.panel.suppressDismiss.Store(false)
 
 	switch int(cmdID) {
 	case cmdCardSwitch:
-		a.asyncSwitch(acc)
+		a.asyncSwitch(acc, false)
+	case cmdCardForceSwitch:
+		a.asyncSwitch(acc, true)
 	case cmdCardAlias:
 		a.editAlias(acc)
 	case cmdCardPin:
-		if _, err := a.st.SetPinned(acc.ID); err == nil {
+		if _, err := a.st.SetPinned(acc.ID); err != nil {
+			a.notify(i18n.Pick(lang, "Pin failed", "锁定失败"), err.Error(), true)
+		} else {
 			a.setFlash(i18n.Pick(lang, "Pinned "+acc.Label(true), "已锁定 "+acc.Label(true)))
 		}
 	case cmdCardRemove:
@@ -791,7 +854,7 @@ func (a *trayApp) handleMenuCommand(id int) {
 	lang := a.currentLang()
 	switch {
 	case id >= cmdSwitchBase && id < cmdSwitchBase+len(a.cachedAccs):
-		a.asyncSwitch(a.cachedAccs[id-cmdSwitchBase])
+		a.asyncSwitch(a.cachedAccs[id-cmdSwitchBase], false)
 	case id == cmdOpenPanel:
 		a.panel.showNearCursor()
 	case id == cmdCaptureLive:
@@ -799,12 +862,18 @@ func (a *trayApp) handleMenuCommand(id int) {
 	case id == cmdAddOfficial:
 		a.asyncAddOfficial()
 	case id == cmdToggleRelaunch:
-		_, _ = a.st.UpdateSettings(func(s *store.Settings) { s.RelaunchDesktop = !s.RelaunchDesktop })
+		if _, err := a.st.UpdateSettings(func(s *store.Settings) { s.RelaunchDesktop = !s.RelaunchDesktop }); err != nil {
+			a.notify(i18n.Pick(lang, "Setting update failed", "保存设置失败"), err.Error(), true)
+		}
 	case id == cmdTogglePin:
-		_, _ = a.st.UpdateSettings(func(s *store.Settings) { s.KeepPinned = !s.KeepPinned })
+		if _, err := a.st.UpdateSettings(func(s *store.Settings) { s.KeepPinned = !s.KeepPinned }); err != nil {
+			a.notify(i18n.Pick(lang, "Setting update failed", "保存设置失败"), err.Error(), true)
+		}
 		a.panel.redraw()
 	case id == cmdToggleMask:
-		_, _ = a.st.UpdateSettings(func(s *store.Settings) { s.MaskEmails = !s.MaskEmails })
+		if _, err := a.st.UpdateSettings(func(s *store.Settings) { s.MaskEmails = !s.MaskEmails }); err != nil {
+			a.notify(i18n.Pick(lang, "Setting update failed", "保存设置失败"), err.Error(), true)
+		}
 		a.refreshTrayVisuals()
 		a.panel.redraw()
 	case id == cmdToggleLogin:
@@ -855,7 +924,7 @@ func (a *trayApp) doCaptureLive() {
 	a.setFlash(msg)
 }
 
-func (a *trayApp) asyncSwitch(acc store.Account) {
+func (a *trayApp) asyncSwitch(acc store.Account, force bool) {
 	if !a.busy.CompareAndSwap(false, true) {
 		return
 	}
@@ -875,14 +944,41 @@ func (a *trayApp) asyncSwitch(acc store.Account) {
 			procPostMessageW.Call(a.hwnd, wmRefreshTray, 0, 0)
 		}()
 
-		res, err := a.st.Switch(acc.ID, store.SwitchOptions{})
+		res, err := a.st.Switch(acc.ID, store.SwitchOptions{Force: force})
 		if err != nil {
 			a.notify(i18n.Pick(lang, "Switch failed", "切换账号失败"), err.Error(), true)
 			return
 		}
 		cfg, _ := a.st.LoadConfig()
 		label := res.Account.Label(cfg.Settings.MaskEmails)
+		if res.AlreadyActive {
+			a.setFlash(i18n.Pick(lang, "Already active · refreshed", "当前已是生效账号 · 已刷新"))
+			return
+		}
+		if res.HasPartialFailure() {
+			var parts []string
+			if res.CLISettingsErr != nil {
+				parts = append(parts, fmt.Sprintf(i18n.Pick(lang, "CLI settings sync failed: %v", "CLI 设置同步失败: %v"), res.CLISettingsErr))
+			}
+			if res.DesktopSyncErr != nil {
+				parts = append(parts, fmt.Sprintf(i18n.Pick(lang, "Desktop state sync failed: %v", "桌面端状态同步失败: %v"), res.DesktopSyncErr))
+			}
+			if res.DesktopRelaunchErr != nil {
+				parts = append(parts, fmt.Sprintf(i18n.Pick(lang, "Desktop relaunch failed: %v", "桌面端重启失败: %v"), res.DesktopRelaunchErr))
+			}
+			a.setFlash(i18n.Pick(lang, "Switched with warnings", "已切换但部分步骤失败"))
+			a.notify(
+				i18n.Pick(lang, "Account Switched (Partial Failure)", "账号已切换（部分步骤失败）"),
+				label+": "+strings.Join(parts, "; "),
+				true,
+			)
+			return
+		}
+
 		msg := i18n.Pick(lang, "Switched to "+label, "已切换至 "+label)
+		if force {
+			msg = i18n.Pick(lang, "Re-applied "+label, "已重新应用 "+label)
+		}
 		a.setFlash(msg)
 
 		detail := msg
@@ -969,7 +1065,7 @@ func (a *trayApp) asyncAddOfficial() {
 func (a *trayApp) editAlias(acc store.Account) {
 	cfg, _ := a.st.LoadConfig()
 	lang := i18n.Resolve(cfg.Settings.Language)
-	a.panel.suppressDismiss = true
+	a.panel.suppressDismiss.Store(true)
 	newAlias, ok := showInputDialog(
 		lang,
 		i18n.Pick(lang, "Set Account Alias", "设置账号别名"),
@@ -979,7 +1075,7 @@ func (a *trayApp) editAlias(acc store.Account) {
 		),
 		acc.Alias,
 	)
-	a.panel.suppressDismiss = false
+	a.panel.suppressDismiss.Store(false)
 	if !ok {
 		return
 	}
@@ -995,7 +1091,7 @@ func (a *trayApp) removeAccount(acc store.Account) {
 	cfg, _ := a.st.LoadConfig()
 	lang := i18n.Resolve(cfg.Settings.Language)
 	label := acc.Label(cfg.Settings.MaskEmails)
-	a.panel.suppressDismiss = true
+	a.panel.suppressDismiss.Store(true)
 	confirmed := showConfirmBox(
 		i18n.Pick(lang, "Remove Account", "移除账号"),
 		i18n.Pick(lang,
@@ -1003,7 +1099,7 @@ func (a *trayApp) removeAccount(acc store.Account) {
 			fmt.Sprintf("确定从 agysw 移除「%s」吗？\n\n这不会登出官方客户端当前的会话。", label),
 		),
 	)
-	a.panel.suppressDismiss = false
+	a.panel.suppressDismiss.Store(false)
 	if !confirmed {
 		return
 	}
@@ -1101,7 +1197,7 @@ func (a *trayApp) promptAndApplyUpdate(manualCheck bool) {
 			return
 		}
 
-		a.panel.suppressDismiss = true
+		a.panel.suppressDismiss.Store(true)
 		confirmed := showConfirmBox(
 			i18n.Pick(lang, "Update agysw", "更新 agysw"),
 			i18n.Pick(lang,
@@ -1109,7 +1205,7 @@ func (a *trayApp) promptAndApplyUpdate(manualCheck bool) {
 				fmt.Sprintf("发现新版本 v%s（当前版本: v%s）。\n\n是否从 GitHub Releases 下载、校验 SHA-256 并立即无感更新重启？\n您已保存的账号和登录凭证不会受任何影响。", info.LatestVersion, info.CurrentVersion),
 			),
 		)
-		a.panel.suppressDismiss = false
+		a.panel.suppressDismiss.Store(false)
 		if !confirmed {
 			return
 		}
@@ -1133,16 +1229,48 @@ func (a *trayApp) promptAndApplyUpdate(manualCheck bool) {
 			return
 		}
 
-		// Launch new binary detached with --post-update and exit current instance seamlessly.
-		newTray := filepath.Join(targetDir, filepath.Base(self))
+		// Resolve canonical tray binary name (strip .old if self was renamed earlier).
+		baseName := strings.TrimSuffix(filepath.Base(self), ".old")
+		if baseName == "" {
+			baseName = "agysw-tray.exe"
+		}
+		newTray := filepath.Join(targetDir, baseName)
+
+		// Verify the freshly updated CLI binary runs cleanly if bundled alongside the tray.
+		cliPath := filepath.Join(targetDir, "agysw.exe")
+		if _, statErr := os.Stat(cliPath); statErr == nil {
+			vCmd := exec.Command(cliPath, "--version")
+			vCmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+			if out, vErr := vCmd.CombinedOutput(); vErr != nil || !strings.HasPrefix(strings.TrimSpace(string(out)), "agysw ") {
+				a.notify(i18n.Pick(lang, "Update verification failed", "更新校验失败"), fmt.Sprintf("agysw --version failed: %v %s", vErr, strings.TrimSpace(string(out))), true)
+				return
+			}
+		}
+
+		// Release singleton mutex BEFORE spawning the updated binary so the new instance
+		// acquires ownership immediately without waiting or racing against our shutdown.
+		a.releaseSingletonMutex()
+
 		cmd := exec.Command(newTray, "--post-update")
 		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000200 | 0x00000008}
 		if err := cmd.Start(); err != nil {
+			// Re-acquire singleton mutex if restart failed so this instance keeps running cleanly.
+			a.mu.Lock()
+			a.hMutex = acquireTrayMutex(false)
+			a.mu.Unlock()
 			a.notify(i18n.Pick(lang, "Restart failed", "重启失败"), err.Error(), true)
 			return
 		}
+
 		releaseBusy = false
-		procPostMessageW.Call(a.hwnd, wmDestroy, 0, 0)
+		// Ask UI thread to tear down cleanly via dedicated wmQuitApp message, plus a hard
+		// failsafe exit timer so an open popup menu or modal loop can never trap this
+		// outgoing process on "Updating...".
+		procPostMessageW.Call(a.hwnd, wmQuitApp, 0, 0)
+		time.AfterFunc(1500*time.Millisecond, func() {
+			a.removeTrayIcon()
+			os.Exit(0)
+		})
 	}()
 }
 

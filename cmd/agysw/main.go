@@ -17,8 +17,8 @@ import (
 	"agysw/internal/updater"
 )
 
-// version is overridden at build time via -ldflags "-X main.version=0.2.1".
-var version = "0.2.1"
+// version is overridden at build time via -ldflags "-X main.version=0.2.2".
+var version = "0.2.2"
 
 func usageText(lang i18n.Lang) string {
 	if lang == i18n.LangZH {
@@ -35,7 +35,7 @@ func usageText(lang i18n.Lang) string {
   agysw alias <账号> [新别名]            设置或清除账号简称 (留空则清除)
   agysw rm <账号>                        移除已保存账号 (不影响当前官方登录会话)
   agysw status [--full]                 查看当前账号、锁定状态、桌面端运行状态与路径
-  agysw pin [on|off|<账号>]             开启/关闭/设置锁定账号 (防后台会话刷新覆写)
+  agysw pin [on|off|<账号>]             开关锁定 (on/off) 或按序号/别名锁定指定账号
   agysw lang [auto|en|zh]               设置界面与 CLI 语言
   agysw update [--check] [--yes]        检查 GitHub Releases 新版本并询问后无感更新
   agysw tray                            启动系统托盘 / 菜单栏界面
@@ -47,6 +47,7 @@ func usageText(lang i18n.Lang) string {
   --relaunch       若桌面端正在运行，优雅关闭后自动重启生效
   --no-relaunch    只切换凭据，不关闭/重启正在运行的桌面端
   --cli-only       仅切换共享凭据与 CLI settings.json，不修改桌面端状态文件
+  --force          即使目标已是当前生效账号，也强制重新应用保存的凭据
 `
 	}
 	return `agysw — Cross-platform account switcher for Google Antigravity (Windows / macOS / Linux)
@@ -62,7 +63,7 @@ Usage:
   agysw alias <ACCOUNT> [NAME]          Set or clear a short alias
   agysw rm <ACCOUNT>                    Forget a saved account (does not sign out official clients)
   agysw status [--full]                 Show active account, pin state, Desktop state, and paths
-  agysw pin [on|off|<ACCOUNT>]          Configure keep-pinned protection against background refreshes
+  agysw pin [on|off|<ACCOUNT>]          Toggle keep-pinned (on/off) or pin ACCOUNT (1, 2, alias...)
   agysw lang [auto|en|zh]               Set display language (auto, en, zh)
   agysw update [--check] [--yes]        Check GitHub Releases and seamlessly update after confirmation
   agysw tray                            Launch native system tray / menu bar UI
@@ -74,6 +75,7 @@ Switch options (for use / switch / next):
   --relaunch       Gracefully close and relaunch Antigravity Desktop if running
   --no-relaunch    Switch credentials only; leave running Desktop untouched
   --cli-only       Update shared credential & CLI settings.json only
+  --force          Re-apply saved credentials even if ACCOUNT is already active
 `
 }
 
@@ -119,8 +121,8 @@ func run(args []string) int {
 	case "use", "switch":
 		if len(rest) == 0 {
 			return handleErr(errors.New(i18n.Pick(lang,
-				"usage: agysw use <ACCOUNT> [--relaunch|--no-relaunch|--cli-only]",
-				"用法: agysw use <账号> [--relaunch|--no-relaunch|--cli-only]",
+				"usage: agysw use <ACCOUNT> [--relaunch|--no-relaunch|--cli-only|--force]",
+				"用法: agysw use <账号> [--relaunch|--no-relaunch|--cli-only|--force]",
 			)))
 		}
 		return handleErr(cmdSwitch(st, lang, rest[0], rest[1:]))
@@ -349,6 +351,8 @@ func cmdSwitch(st *store.Store, lang i18n.Lang, selector string, flags []string)
 			opts.RelaunchDesktop = &v
 		case "--cli-only":
 			opts.CLIOnly = true
+		case "--force":
+			opts.Force = true
 		default:
 			return fmt.Errorf(i18n.Pick(lang, "unknown flag %q", "未知选项 %q"), f)
 		}
@@ -360,32 +364,70 @@ func cmdSwitch(st *store.Store, lang i18n.Lang, selector string, flags []string)
 	}
 	cfg, _ := st.LoadConfig()
 	disp := res.Account.DisplayEmail(cfg.Settings.MaskEmails)
+	targetLabel := disp
 	if res.Account.Alias != "" {
-		fmt.Printf(i18n.Pick(lang, "Switched to: %s (%s)\n", "已切换至: %s (%s)\n"), res.Account.Alias, disp)
-	} else {
-		fmt.Printf(i18n.Pick(lang, "Switched to: %s\n", "已切换至: %s\n"), disp)
+		targetLabel = fmt.Sprintf("%s (%s)", res.Account.Alias, disp)
 	}
 
-	if res.DesktopRelaunched {
+	if res.AlreadyActive {
+		fmt.Printf(i18n.Pick(lang,
+			"Already active: %s (refreshed saved snapshot; Desktop untouched. Pass --force to re-apply saved credentials.)\n",
+			"当前已是生效账号: %s（已刷新本地快照，未重启桌面端；如需强制重新应用凭据请加 --force）。\n",
+		), targetLabel)
+		return nil
+	}
+
+	fmt.Printf(i18n.Pick(lang, "Switched credential to: %s\n", "已切换共享凭据至: %s\n"), targetLabel)
+
+	var partial []string
+	if res.CLISettingsErr != nil {
+		msg := fmt.Sprintf(i18n.Pick(lang,
+			"CLI settings.json sync failed: %v (retry with `agysw use %s --force`)",
+			"CLI settings.json 同步失败: %v（可运行 `agysw use %s --force` 重试）",
+		), res.CLISettingsErr, res.Account.ID)
+		fmt.Println("  [FAIL] " + msg)
+		partial = append(partial, msg)
+	} else {
 		fmt.Println(i18n.Pick(lang,
-			"Desktop (Antigravity.exe): synced and relaunched.",
-			"桌面端 (Antigravity.exe): 已同步状态并自动重启生效。",
+			"  [OK] CLI (agy): settings synced; new sessions will use this account.",
+			"  [OK] CLI (agy): 设置已同步，新启动的 agy 会话将使用该账号。",
+		))
+	}
+
+	if res.DesktopSyncErr != nil {
+		msg := fmt.Sprintf(i18n.Pick(lang,
+			"Desktop state sync failed: %v (retry with `agysw use %s --force`)",
+			"桌面端状态同步失败: %v（可运行 `agysw use %s --force` 重试）",
+		), res.DesktopSyncErr, res.Account.ID)
+		fmt.Println("  [FAIL] " + msg)
+		partial = append(partial, msg)
+	} else if res.DesktopRelaunchErr != nil {
+		msg := fmt.Sprintf(i18n.Pick(lang,
+			"Desktop relaunch failed: %v (please launch Antigravity Desktop manually)",
+			"桌面端重启失败: %v（请手动启动 Antigravity 桌面端）",
+		), res.DesktopRelaunchErr)
+		fmt.Println("  [FAIL] " + msg)
+		partial = append(partial, msg)
+	} else if res.DesktopRelaunched {
+		fmt.Println(i18n.Pick(lang,
+			"  [OK] Antigravity Desktop: synced and relaunched.",
+			"  [OK] Antigravity 桌面端: 已同步状态并自动重启生效。",
 		))
 	} else if res.DesktopNeedsRestart {
 		fmt.Println(i18n.Pick(lang,
-			"Tip: Antigravity.exe is still running. Restart Desktop manually or pass --relaunch.",
-			"提示: 桌面端 (Antigravity.exe) 当前正在运行，请手动重启桌面端，或加上 --relaunch 自动重启。",
+			"  [INFO] Antigravity Desktop is running. Restart Desktop manually or pass --relaunch.",
+			"  [INFO] Antigravity 桌面端当前正在运行，请手动重启，或加上 --relaunch 自动重启。",
 		))
 	} else if res.DesktopSynced {
 		fmt.Println(i18n.Pick(lang,
-			"Desktop (Antigravity.exe): synced for next launch.",
-			"桌面端 (Antigravity.exe): 已同步登录元数据，下次启动即生效。",
+			"  [OK] Antigravity Desktop: synced for next launch.",
+			"  [OK] Antigravity 桌面端: 已同步登录元数据，下次启动即生效。",
 		))
 	}
-	fmt.Println(i18n.Pick(lang,
-		"CLI (agy): new sessions will start under this account.",
-		"CLI (agy): 新启动的 agy 会话将使用该账号。",
-	))
+
+	if len(partial) > 0 {
+		return errors.New(strings.Join(partial, "; "))
+	}
 	return nil
 }
 
@@ -486,15 +528,15 @@ func cmdPin(st *store.Store, lang i18n.Lang, args []string) error {
 		fmt.Printf("keep_pinned=%v, pinned_id=%q\n", cfg.Settings.KeepPinned, cfg.PinnedID)
 		return nil
 	}
-	switch strings.ToLower(args[0]) {
-	case "on", "true", "1":
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "on", "true":
 		_, err := st.UpdateSettings(func(s *store.Settings) { s.KeepPinned = true })
 		if err != nil {
 			return err
 		}
 		fmt.Println(i18n.Pick(lang, "Keep-pinned enabled.", "已开启账号锁定 (keep_pinned=true)。"))
 		return nil
-	case "off", "false", "0":
+	case "off", "false":
 		_, err := st.UpdateSettings(func(s *store.Settings) { s.KeepPinned = false })
 		if err != nil {
 			return err

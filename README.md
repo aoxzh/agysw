@@ -55,10 +55,10 @@ Most Antigravity account tools extract Google's embedded OAuth `client_id`/`clie
 - **Offline Credential Engine (CI-Verified)**: All credential and storage packages (`internal/store`, `internal/keyring`, `internal/token`, `internal/desktop`, `internal/wincred`) import **0 network or TLS packages**, and CI verifies **0 third-party Go modules** and **0 Google API endpoints** across the entire repo.
 - **Native UI on All 3 Operating Systems**:
   - **Windows 10/11 (`agysw-tray.exe`)**: Native Win32 Fluent Design flyout (~3.5 MB, no Electron/WebView2), DWM rounded corners, auto Light/Dark mode, Per-Monitor HiDPI ClearType rendering.
-  - **macOS 13+ (`Agysw.app` via `.dmg` / `.zip`)**: Native universal (Apple Silicon + Intel) SwiftUI/AppKit menu bar popover bundling the universal `agysw` CLI.
+  - **macOS 13+ (`Agysw.app` via `.dmg` / `.zip`)**: Native universal (Apple Silicon + Intel) SwiftUI/AppKit borderless non-activating menu bar panel (`NSPanel` with vibrancy, monochrome template icon, dynamic sizing, multi-display & fullscreen support) bundling the universal `agysw` CLI.
   - **Linux (`agysw-tray` via `.deb` / `.tar.gz`)**: Native GTK3 + Ayatana AppIndicator3 tray & floating card switcher (~50 KB).
-- **Unified CLI + Desktop Switching**: Updates the shared OS keyring slot (`gemini` / `antigravity`), CLI `~/.gemini/antigravity-cli/settings.json` (consumer vs. GCP project mode), and Antigravity Desktop state (`app_storage.json` & `credential-user-scope`), with graceful Desktop close & relaunch.
-- **Automatic Refreshed-Token Preservation & Pin Watcher**: Preserves tokens refreshed by official clients before every switch, writes rolling backups before mutations, and keeps your chosen account pinned if an older background `agy` session refreshes its slot.
+- **Unified CLI + Desktop Switching**: Updates the shared OS keyring slot (`gemini` / `antigravity`), CLI `~/.gemini/antigravity-cli/settings.json` (consumer vs. GCP project mode), and Antigravity Desktop state (`app_storage.json` & `credential-user-scope`), with graceful Desktop close & relaunch and clear per-step status reporting.
+- **Automatic Refreshed-Token Preservation, Encrypted Backups & Cross-Process Lock**: Preserves tokens refreshed by official clients before every switch, writes encrypted rolling backups (DPAPI on Windows; AES-256-GCM keyed via macOS Keychain / Linux Secret Service) before any mutation and aborts if backup fails, coordinates CLI/tray/watcher via a cross-process lock, and remembers manually removed accounts so background refresh never auto-reimports them.
 - **User-Confirmed Seamless GitHub Updates**: Checks `github.com/aoxzh/agysw/releases` directly, displays an update prompt asking if you want to upgrade, verifies **SHA-256** against `SHA256SUMS.txt`, and seamlessly replaces & relaunches without touching saved accounts or logins.
 - **Bilingual (English / 简体中文)** & **Private by Default** (email masking `al*****en@gmail.com`).
 
@@ -100,10 +100,10 @@ Or download `agysw-*-windows-amd64.zip` / `windows-arm64.zip` from [GitHub Relea
 
 ```bash
 # macOS universal .dmg/.zip (requires Xcode CLI tools)
-bash gui/macos/package.sh 0.2.0 dist
+bash gui/macos/package.sh 0.2.2 dist
 
 # Linux .deb + .tar.gz (requires libgtk-3-dev & libayatana-appindicator3-dev)
-bash gui/linux/package-deb.sh 0.2.0 amd64 dist
+bash gui/linux/package-deb.sh 0.2.2 amd64 dist
 ```
 
 ## Quick Start
@@ -126,10 +126,11 @@ agysw use work                   # Switch CLI & Desktop to "work" (shorthand: `a
 agysw next                       # Switch to the next saved account
 agysw use work --no-relaunch     # Switch credentials without restarting running Desktop
 agysw use work --cli-only        # Update shared credential & CLI settings.json only
+agysw use work --force           # Force re-applying saved credentials even if already active
 agysw alias work corp            # Rename alias (omit second arg to clear)
 agysw rm corp                    # Forget from agysw (does not sign out official clients)
 agysw status                     # Show active account, pin state, Desktop status, and paths
-agysw pin on|off                 # Enable/disable keep-pinned watcher protection
+agysw pin on|off|<ACCOUNT>       # Toggle keep-pinned (on/off) or pin account by index/alias (e.g. `pin 1`)
 agysw lang auto|en|zh            # Switch CLI & GUI language
 agysw update                     # Check GitHub Releases, ask confirmation, and seamlessly update
 agysw tray                       # Launch native tray / menu bar UI

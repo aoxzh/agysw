@@ -5,6 +5,7 @@ package main
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -83,7 +84,7 @@ type flyoutPanel struct {
 	owner           *trayApp
 	hwnd            uintptr
 	visible         bool
-	suppressDismiss bool
+	suppressDismiss atomic.Bool
 	trackingMouse   bool
 	dark            bool
 	scale           float64
@@ -339,7 +340,7 @@ func flyoutWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmActivate:
 		if (wParam & 0xFFFF) == waInactive {
-			if !p.suppressDismiss {
+			if !p.suppressDismiss.Load() {
 				p.hide()
 			}
 		}

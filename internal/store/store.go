@@ -24,6 +24,7 @@ var (
 	ErrNoAccounts   = errors.New("no saved accounts yet; run `agysw capture` or `agysw add`")
 	ErrNoLiveCred   = errors.New("no signed-in Antigravity account found in system keyring")
 	ErrLoginAborted = errors.New("sign-in cancelled or did not produce a new account")
+	errLockBusy     = errors.New("operation lock is held by another process")
 )
 
 // Account holds non-secret metadata for a saved Antigravity account.
@@ -67,10 +68,11 @@ type Settings struct {
 
 // Config is the non-secret index stored in config.json.
 type Config struct {
-	Version  int       `json:"version"`
-	PinnedID string    `json:"pinned_id,omitempty"`
-	Settings Settings  `json:"settings"`
-	Accounts []Account `json:"accounts"`
+	Version      int       `json:"version"`
+	PinnedID     string    `json:"pinned_id,omitempty"`
+	DismissedIDs []string  `json:"dismissed_ids,omitempty"`
+	Settings     Settings  `json:"settings"`
+	Accounts     []Account `json:"accounts"`
 }
 
 func defaultConfig() Config {
@@ -88,6 +90,7 @@ func defaultConfig() Config {
 
 // Store manages saved accounts, live credentials, backups, and Desktop/CLI sync across OSes.
 type Store struct {
+	opMu             sync.Mutex
 	mu               sync.Mutex
 	HomeDir          string
 	CLITokenFile     string // ~/.gemini/antigravity-cli/antigravity-oauth-token
@@ -129,6 +132,44 @@ func (s *Store) configPath() string {
 
 func (s *Store) backupsDir() string {
 	return filepath.Join(s.HomeDir, "backups")
+}
+
+func (s *Store) opLockPath() string {
+	return filepath.Join(s.HomeDir, "operation.lock")
+}
+
+// acquireOpLock serializes mutating account operations across both goroutines and OS processes.
+// Lock order is strictly opLock -> s.mu.
+func (s *Store) acquireOpLock() (func(), error) {
+	s.opMu.Lock()
+	fl, err := lockOpFile(s.opLockPath(), false)
+	if err != nil {
+		s.opMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		fl.Release()
+		s.opMu.Unlock()
+	}, nil
+}
+
+// tryOpLock attempts a non-blocking cross-process lock for background WatchTick calls.
+func (s *Store) tryOpLock() (func(), bool, error) {
+	if !s.opMu.TryLock() {
+		return nil, false, nil
+	}
+	fl, err := lockOpFile(s.opLockPath(), true)
+	if err != nil {
+		s.opMu.Unlock()
+		if errors.Is(err, errLockBusy) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return func() {
+		fl.Release()
+		s.opMu.Unlock()
+	}, true, nil
 }
 
 // LoadConfig reads config.json, returning defaults if it does not exist yet.
@@ -240,6 +281,12 @@ func (s *Store) readLiveLocked() (*LiveState, error) {
 
 // CaptureLive captures the currently signed-in account into the managed vault.
 func (s *Store) CaptureLive(alias string) (acct Account, created bool, err error) {
+	unlockOp, err := s.acquireOpLock()
+	if err != nil {
+		return Account{}, false, err
+	}
+	defer unlockOp()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -247,10 +294,10 @@ func (s *Store) CaptureLive(alias string) (acct Account, created bool, err error
 	if err != nil {
 		return Account{}, false, err
 	}
-	return s.upsertFromLiveLocked(live, alias, false)
+	return s.upsertFromLiveLocked(live, alias, false, true)
 }
 
-func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin bool) (Account, bool, error) {
+func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin bool, clearDismissed bool) (Account, bool, error) {
 	cfg, err := s.loadConfigLocked()
 	if err != nil {
 		return Account{}, false, err
@@ -296,6 +343,9 @@ func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin boo
 		cfg.Accounts[idx].LastUsedAt = now
 	}
 
+	if clearDismissed {
+		cfg.DismissedIDs = removeID(cfg.DismissedIDs, cfg.Accounts[idx].ID)
+	}
 	if forcePin || cfg.PinnedID == "" {
 		cfg.PinnedID = cfg.Accounts[idx].ID
 	}
@@ -309,21 +359,39 @@ func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin boo
 type SwitchOptions struct {
 	RelaunchDesktop *bool
 	CLIOnly         bool
+	Force           bool
 	StopTimeout     time.Duration
 }
 
-// SwitchResult describes what happened during Switch.
+// SwitchResult describes what happened during Switch, reporting each sync step separately.
 type SwitchResult struct {
 	Account             Account
+	AlreadyActive       bool
+	CredentialSwitched  bool
+	CLISettingsSynced   bool
+	CLISettingsErr      error
 	DesktopWasRunning   bool
 	DesktopRelaunched   bool
 	DesktopNeedsRestart bool
 	DesktopSynced       bool
+	DesktopSyncErr      error
+	DesktopRelaunchErr  error
 	SyncedPreviousEmail string
+}
+
+// HasPartialFailure reports whether the live credential switched cleanly but a secondary sync step failed.
+func (r *SwitchResult) HasPartialFailure() bool {
+	return r != nil && (r.CLISettingsErr != nil || r.DesktopSyncErr != nil || r.DesktopRelaunchErr != nil)
 }
 
 // Switch switches the live Antigravity CLI & Desktop credentials to the selected account.
 func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, error) {
+	unlockOp, err := s.acquireOpLock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlockOp()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -349,6 +417,30 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 	}
 	target := cfg.Accounts[idx]
 
+	// Re-selecting the already-active account must not overwrite refreshed live tokens with
+	// an older vault snapshot or trigger an unnecessary Desktop restart unless Force is set.
+	if !opts.Force && liveErr == nil && live != nil && live.Identity.AccountID == target.ID {
+		if err := s.Backend.WriteVault(target.ID, live.Raw); err != nil {
+			return nil, fmt.Errorf("refresh saved snapshot for %s: %w", target.Label(false), err)
+		}
+		if live.Identity.Email != "" {
+			cfg.Accounts[idx].Email = live.Identity.Email
+		}
+		cfg.Accounts[idx].AuthMethod = live.Identity.AuthMethod
+		cfg.Accounts[idx].ProjectID = live.Identity.ProjectID
+		cfg.Accounts[idx].Region = live.Identity.Region
+		cfg.Accounts[idx].LastUsedAt = time.Now().UTC().Format(time.RFC3339)
+		cfg.DismissedIDs = removeID(cfg.DismissedIDs, target.ID)
+		cfg.PinnedID = target.ID
+		if err := s.saveConfigLocked(cfg); err != nil {
+			return nil, err
+		}
+		return &SwitchResult{
+			Account:       cfg.Accounts[idx],
+			AlreadyActive: true,
+		}, nil
+	}
+
 	targetBlob, err := s.Backend.ReadVault(target.ID)
 	if err != nil {
 		if errors.Is(err, keyring.ErrNotFound) {
@@ -363,11 +455,13 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 
 	res := &SwitchResult{Account: target}
 
-	// 1. Preserve currently live account's refreshed token before replacing it.
+	// 1. Back up the currently live credential and fail fast if recoverability cannot be guaranteed.
 	var prevLiveRaw []byte
 	if liveErr == nil && live != nil {
 		prevLiveRaw = append([]byte(nil), live.Raw...)
-		_ = s.backupLiveLocked(prevLiveRaw)
+		if err := s.backupLiveLocked(prevLiveRaw); err != nil {
+			return nil, fmt.Errorf("pre-switch backup failed (switch aborted to protect current login): %w", err)
+		}
 		if prevIdx := findByID(cfg.Accounts, live.Identity.AccountID); prevIdx >= 0 && live.Identity.AccountID != target.ID {
 			if err := s.Backend.WriteVault(live.Identity.AccountID, prevLiveRaw); err == nil {
 				res.SyncedPreviousEmail = cfg.Accounts[prevIdx].Email
@@ -414,15 +508,22 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 		}
 		return nil, fmt.Errorf("write live credential: %w", err)
 	}
+	res.CredentialSwitched = true
 
-	// 4. Sync CLI settings.json.
+	// 4. Sync CLI settings.json (track result explicitly instead of ignoring failures).
 	if s.Desktop != nil {
-		_ = s.Desktop.SyncCLISettings(targetID.AuthMethod, targetID.ProjectID, targetID.Region)
+		if err := s.Desktop.SyncCLISettings(targetID.AuthMethod, targetID.ProjectID, targetID.Region); err != nil {
+			res.CLISettingsErr = err
+		} else {
+			res.CLISettingsSynced = true
+		}
 	}
 
 	// 5. Sync Desktop metadata safely when Desktop is stopped.
 	if !opts.CLIOnly && s.Desktop != nil && s.Desktop.DesktopInstalled() && (!desktopRunning || desktopStopped) {
-		if err := s.Desktop.SyncDesktopState(targetID.Email, targetID.AuthMethod == token.AuthMethodGCP); err == nil {
+		if err := s.Desktop.SyncDesktopState(targetID.Email, targetID.AuthMethod == token.AuthMethodGCP); err != nil {
+			res.DesktopSyncErr = err
+		} else {
 			res.DesktopSynced = true
 		}
 	}
@@ -432,9 +533,10 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 	if targetID.Email != "" {
 		cfg.Accounts[idx].Email = targetID.Email
 	}
+	cfg.DismissedIDs = removeID(cfg.DismissedIDs, target.ID)
 	cfg.PinnedID = target.ID
 	if err := s.saveConfigLocked(cfg); err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Account = cfg.Accounts[idx]
 
@@ -442,6 +544,7 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 	if desktopStopped && relaunchDesktop && s.Desktop != nil {
 		if err := s.Desktop.Relaunch(); err != nil {
 			res.DesktopNeedsRestart = true
+			res.DesktopRelaunchErr = err
 		} else {
 			res.DesktopRelaunched = true
 		}
@@ -452,8 +555,16 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 
 // AddViaOfficialLogin safely backs up the active slot, clears it temporarily,
 // invokes launchOfficial (official agy binary), captures the newly signed-in account,
-// and restores the previous slot if cancelled or failed.
+// verifies the active live slot, and restores the previous slot if cancelled or failed.
+// Holds the cross-process operation lock for the entire login flow so background WatchTick
+// cannot restore a previously pinned account mid-login.
 func (s *Store) AddViaOfficialLogin(alias string, launchOfficial func() error) (Account, error) {
+	unlockOp, err := s.acquireOpLock()
+	if err != nil {
+		return Account{}, err
+	}
+	defer unlockOp()
+
 	s.mu.Lock()
 	cfg, err := s.loadConfigLocked()
 	if err != nil {
@@ -472,7 +583,10 @@ func (s *Store) AddViaOfficialLogin(alias string, launchOfficial func() error) (
 	var prevRaw []byte
 	if prevErr == nil && prevLive != nil {
 		prevRaw = append([]byte(nil), prevLive.Raw...)
-		_ = s.backupLiveLocked(prevRaw)
+		if err := s.backupLiveLocked(prevRaw); err != nil {
+			s.mu.Unlock()
+			return Account{}, fmt.Errorf("pre-login backup failed (aborted to protect current login): %w", err)
+		}
 		if idx := findByID(cfg.Accounts, prevLive.Identity.AccountID); idx >= 0 {
 			_ = s.Backend.WriteVault(prevLive.Identity.AccountID, prevRaw)
 		}
@@ -500,15 +614,24 @@ func (s *Store) AddViaOfficialLogin(alias string, launchOfficial func() error) (
 		return Account{}, ErrLoginAborted
 	}
 
-	acct, _, err := s.upsertFromLiveLocked(after, alias, true)
+	acct, _, err := s.upsertFromLiveLocked(after, alias, true, true)
 	if err != nil {
 		if len(prevRaw) > 0 {
 			_ = s.writeLiveAllLocked(prevRaw)
 		}
 		return Account{}, err
 	}
+
+	// Verify the active live account still matches the newly captured account before reporting success.
+	verifyLive, vErr := s.readLiveLocked()
+	if vErr != nil || verifyLive == nil || verifyLive.Identity.AccountID != acct.ID {
+		return Account{}, fmt.Errorf("active account changed unexpectedly while completing sign-in (expected %s)", acct.Email)
+	}
+
 	if s.Desktop != nil {
-		_ = s.Desktop.SyncCLISettings(after.Identity.AuthMethod, after.Identity.ProjectID, after.Identity.Region)
+		if syncErr := s.Desktop.SyncCLISettings(after.Identity.AuthMethod, after.Identity.ProjectID, after.Identity.Region); syncErr != nil {
+			return acct, fmt.Errorf("account %s saved, but CLI settings sync failed (run `agysw use %s --force` to retry): %w", acct.Label(false), acct.ID, syncErr)
+		}
 	}
 	return acct, nil
 }
@@ -539,8 +662,15 @@ func (s *Store) SetAlias(selector, alias string) (Account, error) {
 	return cfg.Accounts[idx], nil
 }
 
-// Remove deletes an account from the managed vault without touching live sessions.
+// Remove deletes an account from the managed vault without touching live sessions,
+// and records its ID in dismissed_ids so background WatchTick will not auto-reimport it.
 func (s *Store) Remove(selector string) (Account, error) {
+	unlockOp, err := s.acquireOpLock()
+	if err != nil {
+		return Account{}, err
+	}
+	defer unlockOp()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -560,6 +690,7 @@ func (s *Store) Remove(selector string) (Account, error) {
 	if cfg.PinnedID == removed.ID {
 		cfg.PinnedID = ""
 	}
+	cfg.DismissedIDs = addUniqueID(cfg.DismissedIDs, removed.ID)
 	if err := s.saveConfigLocked(cfg); err != nil {
 		return Account{}, err
 	}
@@ -568,6 +699,12 @@ func (s *Store) Remove(selector string) (Account, error) {
 
 // SetPinned pins a specific account and enables keep_pinned.
 func (s *Store) SetPinned(selector string) (Account, error) {
+	unlockOp, err := s.acquireOpLock()
+	if err != nil {
+		return Account{}, err
+	}
+	defer unlockOp()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -602,7 +739,17 @@ type WatchEvent struct {
 }
 
 // WatchTick checks the live OS keyring purely locally (zero network).
+// Skips cleanly if another mutating operation (such as add or switch) holds the cross-process lock.
 func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
+	unlockOp, acquired, err := s.tryOpLock()
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, nil
+	}
+	defer unlockOp()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -642,7 +789,11 @@ func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
 
 	idx := findByID(cfg.Accounts, live.Identity.AccountID)
 	if idx < 0 {
-		acct, _, upErr := s.upsertFromLiveLocked(live, "", true)
+		// Respect user's explicit removal until they manually run capture or add again.
+		if containsID(cfg.DismissedIDs, live.Identity.AccountID) {
+			return nil, nil
+		}
+		acct, _, upErr := s.upsertFromLiveLocked(live, "", true, false)
 		if upErr != nil {
 			return nil, upErr
 		}
@@ -809,6 +960,41 @@ func findByID(accounts []Account, id string) int {
 		}
 	}
 	return -1
+}
+
+func containsID(ids []string, id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+func addUniqueID(ids []string, id string) []string {
+	if id == "" || containsID(ids, id) {
+		return ids
+	}
+	return append(ids, id)
+}
+
+func removeID(ids []string, id string) []string {
+	if id == "" || len(ids) == 0 {
+		return ids
+	}
+	out := ids[:0]
+	for _, x := range ids {
+		if x != id {
+			out = append(out, x)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func validateAliasAvailable(accounts []Account, alias, selfID string) error {

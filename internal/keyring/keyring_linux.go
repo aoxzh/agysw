@@ -4,6 +4,7 @@ package keyring
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -33,7 +34,7 @@ func (b *LinuxBackend) DisplayName() string {
 }
 
 func (b *LinuxBackend) BackupExtension() string {
-	return ".json"
+	return ".enc"
 }
 
 func (b *LinuxBackend) vaultFile(accountID string) string {
@@ -104,8 +105,56 @@ func (b *LinuxBackend) DeleteVault(accountID string) error {
 	return err
 }
 
+func (b *LinuxBackend) backupKeyFile() string {
+	return filepath.Join(b.VaultDir, ".backup.key")
+}
+
+func (b *LinuxBackend) getOrCreateBackupKey() ([]byte, error) {
+	if secretToolAvailable() {
+		raw, err := linuxSecretLookup(VaultService, backupKeyAccount)
+		if err == nil {
+			if key, dErr := hex.DecodeString(strings.TrimSpace(string(raw))); dErr == nil && len(key) == backupKeySize {
+				return key, nil
+			}
+		}
+		if err == nil || errors.Is(err, ErrNotFound) {
+			key, gErr := GenerateBackupKey()
+			if gErr != nil {
+				return nil, gErr
+			}
+			hexKey := []byte(hex.EncodeToString(key))
+			if sErr := linuxSecretStore("agysw backup encryption key", VaultService, backupKeyAccount, hexKey); sErr == nil {
+				return key, nil
+			}
+		}
+	}
+
+	// Headless Linux fallback: keep a random 256-bit key in a 0600 file inside VaultDir.
+	keyPath := b.backupKeyFile()
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		if key, dErr := hex.DecodeString(strings.TrimSpace(string(raw))); dErr == nil && len(key) == backupKeySize {
+			return key, nil
+		}
+	}
+	key, err := GenerateBackupKey()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(b.VaultDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create vault dir for backup key: %w", err)
+	}
+	if err := os.WriteFile(keyPath, []byte(hex.EncodeToString(key)+"\n"), 0o600); err != nil {
+		return nil, fmt.Errorf("write headless backup key: %w", err)
+	}
+	return key, nil
+}
+
 func (b *LinuxBackend) ProtectBackup(plain []byte) ([]byte, error) {
-	return append([]byte(nil), plain...), nil
+	key, err := b.getOrCreateBackupKey()
+	if err != nil {
+		return nil, err
+	}
+	return EncryptBackupAESGCM(key, plain)
 }
 
 func secretToolAvailable() bool {

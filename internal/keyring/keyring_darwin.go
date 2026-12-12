@@ -35,7 +35,7 @@ func (b *DarwinBackend) DisplayName() string {
 }
 
 func (b *DarwinBackend) BackupExtension() string {
-	return ".json"
+	return ".enc"
 }
 
 func (b *DarwinBackend) ReadLive() ([]byte, time.Time, error) {
@@ -66,8 +66,30 @@ func (b *DarwinBackend) DeleteVault(accountID string) error {
 	return macDelete(VaultService, accountID)
 }
 
+func (b *DarwinBackend) getOrCreateBackupKey() ([]byte, error) {
+	key, err := macGet(VaultService, backupKeyAccount)
+	if err == nil && len(key) == backupKeySize {
+		return key, nil
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("read backup key from macOS Keychain: %w", err)
+	}
+	key, err = GenerateBackupKey()
+	if err != nil {
+		return nil, err
+	}
+	if err := macSet(VaultService, backupKeyAccount, key); err != nil {
+		return nil, fmt.Errorf("store backup key in macOS Keychain: %w", err)
+	}
+	return key, nil
+}
+
 func (b *DarwinBackend) ProtectBackup(plain []byte) ([]byte, error) {
-	return append([]byte(nil), plain...), nil
+	key, err := b.getOrCreateBackupKey()
+	if err != nil {
+		return nil, err
+	}
+	return EncryptBackupAESGCM(key, plain)
 }
 
 func macGet(service, account string) ([]byte, error) {

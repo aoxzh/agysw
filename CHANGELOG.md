@@ -2,6 +2,23 @@
 
 All notable changes to `agysw` are documented in this file.
 
+## [v0.2.2] - 2026-12-12
+
+### Fixed
+- **Windows Seamless Self-Update (`agysw-tray.exe`)**: Fixed an issue where clicking Update could stay stuck on "Updating..." without handing off to the new version. The tray now verifies downloaded executable headers, validates the updated `agysw.exe`, releases its singleton mutex *before* launching the updated process, shuts down via a dedicated quit message + failsafe timer, and cleans up `.old` leftovers cleanly after handoff.
+- **macOS Menu Bar Panel Redesign (`Agysw.app`)**:
+  - Replaced `NSPopover` (which left an ~89 pt vertical gap under the menu bar due to unsynchronized default `320×320` sizing) with a Magpie-style borderless, non-activating floating `NSPanel` (`NSVisualEffectView` vibrancy, soft shadow, subtle border, monochrome template menu bar icon).
+  - Measures SwiftUI content dynamically via `NSHostingController.sizeThatFits(in:)`, anchors snugly 5 pt below the clicked status icon on the active screen/Space (multi-display, fullscreen, and auto-hide menu bar friendly), expands downward with a fixed top edge, scrolls long account lists (>5) while keeping header & footer visible, avoids stealing focus, and dismisses on outside click, icon re-click, or `Esc`.
+  - Added distinct Loading, Load Error (with Retry), and Empty states; checked CLI exit codes for all actions (`use`, `capture`, `alias`, `pin`, `rm`, `config set`) so failures never flash success; added `O_CLOEXEC` to the single-instance `flock` descriptor; upgraded macOS `.app` self-update to verify extracted binaries and perform rollback-capable atomic replacement.
+- **Core Engine & CLI Reliability (`internal/store`, `cmd/agysw`)**:
+  - **No destructive overwrite on re-selecting the active account**: Selecting the already-active account now refreshes the saved vault snapshot from the live credential without overwriting refreshed tokens or restarting Desktop. Pass `--force` (or choose "Re-apply saved credentials" in the tray context menu) to explicitly re-apply saved credentials.
+  - **Cross-process operation lock (`operation.lock`)**: Serializes `add`, `use`, `capture`, `rm`, and `pin` across processes (`LockFileEx` on Windows, `flock` on macOS/Linux) while background `WatchTick` skips cleanly via non-blocking `TryLock`, eliminating races where a background watcher could restore a previously pinned account mid-login. Also verifies the live active account after sign-in.
+  - **Strict pre-switch / pre-login backup check**: Aborts before mutating live credentials if the encrypted pre-switch backup cannot be written.
+  - **Remember manually removed accounts (`dismissed_ids`)**: Removing an account that is still signed in officially no longer causes the next watch tick to auto-reimport and re-pin it; running `agysw capture` or `agysw add` explicitly clears the dismissed state.
+  - **Per-step sync reporting**: Separately tracks and reports live credential switch, CLI `settings.json` sync, Desktop state sync, and Desktop relaunch results, returning non-zero exit status and clear retry guidance on partial failures.
+  - **Encrypted local rolling backups on macOS & Linux**: Replaced raw `0600` backup files on macOS/Linux with authenticated AES-256-GCM encrypted `.enc` files keyed by a random 256-bit key in macOS Keychain / Linux Secret Service (with a `0600` local key fallback on headless Linux).
+  - **CLI `agysw pin` compatibility change**: Numeric arguments (`agysw pin 1`, `agysw pin 2`, ...) are now always interpreted as 1-based account indices; use `agysw pin on` / `agysw pin off` (or `true`/`false`) to toggle `keep_pinned`.
+
 ## [v0.2.1] - 2026-12-12
 
 ### Fixed

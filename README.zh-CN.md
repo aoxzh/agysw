@@ -55,10 +55,10 @@
 - **凭据层纯离线（CI 强制校验）**：所有凭据、密钥环、Token 解析与桌面同步包（`internal/store`、`internal/keyring`、`internal/token`、`internal/desktop`、`internal/wincred`）导入的**网络/TLS 包数量为 0**；CI 同时强制检查 **0 外部 Go 模块** 与 **0 Google API 域名**。
 - **三大系统原生托盘 / 菜单栏界面**：
   - **Windows 10/11（`agysw-tray.exe`）**：原生 Win32 Fluent 浮窗（约 3.5 MB，无 Electron / WebView2），支持 DWM 圆角、自动深浅色、高 DPI ClearType 字体。
-  - **macOS 13+（`Agysw.app` / `.dmg` 安装包）**：原生通用版（Apple Silicon + Intel）SwiftUI / AppKit 菜单栏浮窗，内置通用版 `agysw` CLI。
+  - **macOS 13+（`Agysw.app` / `.dmg` 安装包）**：原生通用版（Apple Silicon + Intel）SwiftUI / AppKit 无边框非激活菜单栏悬浮面板（磨砂材质、自适应深浅色模板图标、动态高度贴合、多显示器与全屏空间支持），内置通用版 `agysw` CLI。
   - **Linux（`agysw-tray` / `.deb` 安装包）**：原生 GTK3 + Ayatana AppIndicator3 托盘与浮窗面板（约 50 KB）。
-- **CLI 与桌面端同步切换**：原子更新系统共享槽位（`gemini` / `antigravity`）、同步 CLI `~/.gemini/antigravity-cli/settings.json`（个人号与 GCP 项目自动切换）与桌面端 `app_storage.json` / `credential-user-scope`，支持桌面端优雅关闭并自动重启生效。
-- **自动回存刷新 Token 与锁定守护**：每次切号前自动将旧账号已刷新的 Token 回存并加密备份；后台纯本地监听凭据变动，防旧 `agy` 终端刷新覆写锁定账号，新登录账号自动导入。
+- **CLI 与桌面端同步切换**：原子更新系统共享槽位（`gemini` / `antigravity`）、同步 CLI `~/.gemini/antigravity-cli/settings.json`（个人号与 GCP 项目自动切换）与桌面端 `app_storage.json` / `credential-user-scope`，支持桌面端优雅关闭并自动重启生效，并分步汇报同步结果。
+- **自动回存刷新 Token、加密备份与跨进程互斥守护**：每次切号或登录前强制写入加密滚动备份（Windows 使用 DPAPI，macOS / Linux 使用 AES-256-GCM 且主密钥存放于系统钥匙串 / Secret Service；备份失败则中止切号）；登录、切号与后台监听共享跨进程操作锁防冲突；记录手动移除的账号避免后台刷新重新自动导入。
 - **直连 GitHub Releases 检测更新 + 询问后无感更新**：仅直连本仓库 GitHub Releases 检查新版，弹出更新提示条与确认对话框，用户同意后自动下载并校验 `SHA256SUMS.txt` 无感替换重启，**绝不触碰已保存的账号和登录凭证**。
 - **中英双语自适应** & **默认邮箱脱敏**（`al*****en@gmail.com`）。
 
@@ -100,10 +100,10 @@ irm https://raw.githubusercontent.com/aoxzh/agysw/main/scripts/install.ps1 | iex
 
 ```bash
 # macOS 通用版 .dmg/.zip（需安装 Xcode Command Line Tools）
-bash gui/macos/package.sh 0.2.0 dist
+bash gui/macos/package.sh 0.2.2 dist
 
 # Linux .deb + .tar.gz（需 libgtk-3-dev 与 libayatana-appindicator3-dev）
-bash gui/linux/package-deb.sh 0.2.0 amd64 dist
+bash gui/linux/package-deb.sh 0.2.2 amd64 dist
 ```
 
 ## 上手使用
@@ -126,10 +126,11 @@ agysw use work                   # 同步切换 CLI 与桌面端（简写：agys
 agysw next                       # 快速切换到下一个账号
 agysw use work --no-relaunch     # 仅切凭据，不重启正在运行的桌面端
 agysw use work --cli-only        # 仅更新共享凭据与 CLI settings.json
+agysw use work --force           # 即使已是当前账号，也强制重新应用保存的凭据
 agysw alias work company         # 修改别名（省略第二个参数则清除）
 agysw rm company                 # 从 agysw 移除（不会登出官方客户端当前会话）
 agysw status                     # 查看当前账号、锁定状态、桌面端状态与路径
-agysw pin on|off                 # 开启/关闭账号锁定守护
+agysw pin on|off|<账号>          # 开关锁定守护（on/off）或按序号/别名锁定指定账号（如 pin 1）
 agysw lang auto|en|zh            # 切换 CLI 与图形界面语言
 agysw update                     # 检查 GitHub Releases 新版并询问后无感更新
 agysw tray                       # 启动系统托盘 / 菜单栏界面

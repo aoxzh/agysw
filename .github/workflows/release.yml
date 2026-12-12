@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Pre-Release Audit & Tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Zero-deps & Zero-network Gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(go list -m all | wc -l | tr -d ' ')" -eq 1
+          NET_DEPS="$(go list -f '{{range .Deps}}{{println .}}{{end}}' ./... | sort -u | grep -E '^(net($|/)|crypto/tls)' || true)"
+          test -z "$NET_DEPS"
+          go vet ./...
+          go test ./...
+
+  build-and-publish:
+    name: Build 3-OS Binaries & Publish Release
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = if ('${{ github.event.inputs.version }}') { '${{ github.event.inputs.version }}' } else { '${{ github.ref_name }}' }
+          if (-not $tag.StartsWith('v')) { $tag = "v$tag" }
+          $clean = $tag.TrimStart('v')
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "clean=$clean" >> $env:GITHUB_OUTPUT
+
+      - name: Embed Windows PE icon resource (amd64)
+        shell: pwsh
+        run: |
+          $windres = Get-Command windres -ErrorAction SilentlyContinue
+          if ($windres) {
+            Push-Location assets/windows
+            windres -O coff -F pe-x86-64 app.rc -o ..\..\cmd\agysw-tray\rsrc_windows_amd64.syso
+            windres -O coff -F pe-x86-64 app.rc -o ..\..\cmd\agysw\rsrc_windows_amd64.syso
+            Pop-Location
+          }
+
+      - name: Build all platform release archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = '${{ steps.ver.outputs.clean }}'
+          $out = Join-Path $PWD 'release-assets'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $env:CGO_ENABLED = '0'
+
+          # Windows archives (CLI + Fluent Tray GUI)
+          foreach ($arch in @('amd64', 'arm64')) {
+            $stage = Join-Path $out "stage-win-$arch"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            $env:GOOS = 'windows'
+            $env:GOARCH = $arch
+            go build -trimpath -ldflags="-s -w -X main.version=$ver" -o (Join-Path $stage 'agysw.exe') ./cmd/agysw
+            go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=$ver" -o (Join-Path $stage 'agysw-tray.exe') ./cmd/agysw-tray
+            Copy-Item README.md, README.zh-CN.md, LICENSE $stage
+            $zip = Join-Path $out "agysw-$ver-windows-$arch.zip"
+            Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+            Remove-Item -Recurse -Force $stage
+          }
+
+          # macOS & Linux archives (CLI)
+          foreach ($pair in @(@('darwin', 'arm64'), @('darwin', 'amd64'), @('linux', 'amd64'), @('linux', 'arm64'))) {
+            $goos = $pair[0]
+            $arch = $pair[1]
+            $stage = Join-Path $out "stage-$goos-$arch"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            $env:GOOS = $goos
+            $env:GOARCH = $arch
+            go build -trimpath -ldflags="-s -w -X main.version=$ver" -o (Join-Path $stage 'agysw') ./cmd/agysw
+            Copy-Item README.md, README.zh-CN.md, LICENSE $stage
+            $tar = Join-Path $out "agysw-$ver-$goos-$arch.tar.gz"
+            tar -czf $tar -C $stage .
+            Remove-Item -Recurse -Force $stage
+          }
+
+          # SHA256SUMS.txt
+          Push-Location $out
+          $files = Get-ChildItem -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          Set-Content -Path 'SHA256SUMS.txt' -Value $lines -Encoding ascii
+          Pop-Location
+          Get-ChildItem $out | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.ver.outputs.tag }}'
+          $notes = @"
+          ## agysw $tag
+
+          100% offline cross-platform account switcher for Google Antigravity (\`agy\` CLI & Desktop App) — zero network calls, zero proxy, zero external dependencies.
+
+          纯离线跨平台 Google Antigravity 账号切换工具（同步 \`agy\` CLI 与桌面端），零网络请求、零反代、零外部依赖。
+
+          ### Downloads / 下载说明
+          - **Windows (x64 / ARM64)**: Download \`agysw-*-windows-*.zip\` (includes both \`agysw.exe\` CLI and \`agysw-tray.exe\` native Windows 11 Fluent system tray app)
+          - **macOS (Apple Silicon / Intel)**: Download \`agysw-*-darwin-*.tar.gz\`
+          - **Linux (x64 / ARM64)**: Download \`agysw-*-linux-*.tar.gz\`
+
+          ### Verification / 校验
+          Check \`SHA256SUMS.txt\` to verify download integrity.
+          "@
+          $assets = Get-ChildItem -Path 'release-assets' -File | Select-Object -ExpandProperty FullName
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --title "agysw $tag" --notes $notes
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "agysw $tag" --notes $notes
+          }

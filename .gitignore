@@ -1,0 +1,10 @@
+dist/
+release-assets/
+*.exe
+*.syso
+*.zip
+*.tar.gz
+*.log
+*.dpapi
+.DS_Store
+Thumbs.db

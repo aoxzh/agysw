@@ -1,0 +1,28 @@
+# agysw
+
+> 100% offline, zero-dependency account switcher for Google Antigravity (`agy` CLI & Antigravity Desktop App) on Windows, macOS, and Linux — with a native Windows 11 Fluent Design system tray flyout (`agysw-tray.exe`).
+
+## Canonical Facts
+
+- Repository: https://github.com/aoxzh/agysw
+- License: MIT
+- Language: Go (standard library only, 0 external Go modules, 0 CGO)
+- Network activity: **None**. Imports 0 `net`, `net/http`, or `crypto/tls` packages (enforced on every CI run).
+- Policy boundary: Does NOT extract Google OAuth `client_id`/`client_secret` from `agy`, does NOT poll undocumented quota endpoints (`daily-cloudcode-pa.googleapis.com`), and does NOT act as an API reverse proxy. All sign-ins and model requests run inside unmodified official Antigravity clients.
+- Platforms:
+  - `agysw` CLI: Windows (`amd64`, `arm64`), macOS (`arm64`, `amd64`), Linux (`amd64`, `arm64`).
+  - `agysw-tray.exe` GUI: Windows 10/11 native Win32 Fluent Design system tray flyout (~3 MB, no Electron/WebView2, automatic Light/Dark mode, bilingual EN/zh-CN).
+
+## How It Works
+
+1. Antigravity 2.x CLI (`agy`) and Antigravity Desktop App share one OS keyring credential slot (`gemini` / `antigravity`).
+2. `agysw capture` snapshots the currently signed-in credential into the OS-native encrypted vault (Windows Credential Manager + DPAPI fallback, macOS Keychain via `/usr/bin/security` stdin, or Linux Secret Service `secret-tool` / `0600` fallback).
+3. `agysw add` safely backs up the current slot, clears it temporarily, launches the official `agy` binary for Google sign-in, captures the new account, and automatically rolls back if cancelled.
+4. `agysw use <account>` (or clicking a card in `agysw-tray.exe`) saves any refreshed tokens of the outgoing account, atomically swaps the shared OS credential slot, updates CLI `settings.json` (`consumer` vs. `gcp`), syncs Desktop `app_storage.json` and clears stale `credential-user-scope`, and optionally closes and relaunches Antigravity Desktop cleanly.
+
+## Documentation
+
+- [English README](README.md)
+- [简体中文说明](README.zh-CN.md)
+- [Security & Trust Model](SECURITY.md)
+- [Changelog](CHANGELOG.md)

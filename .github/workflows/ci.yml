@@ -7,7 +7,7 @@ on:
 
 jobs:
   test-and-audit:
-    name: Test & Zero-Network Audit (${{ matrix.os }})
+    name: Test, Security Audit & Native GUI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,8 +19,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+          cache: false
 
-      - name: Verify zero external dependencies
+      - name: Verify zero external Go dependencies
         shell: bash
         run: |
           MODS="$(go list -m all)"
@@ -30,54 +31,44 @@ jobs:
             exit 1
           fi
 
-      - name: Verify zero network package imports
+      - name: Verify offline credential engine (zero network imports & zero Google endpoints)
         shell: bash
         run: |
-          NET_DEPS="$(go list -f '{{range .Deps}}{{println .}}{{end}}' ./... | sort -u | grep -E '^(net($|/)|crypto/tls)' || true)"
+          set -euo pipefail
+          CRED_PKGS="./internal/store ./internal/keyring ./internal/token ./internal/desktop"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            CRED_PKGS="$CRED_PKGS ./internal/wincred"
+          fi
+          NET_DEPS="$(go list -f '{{range .Deps}}{{println .}}{{end}}' $CRED_PKGS | sort -u | grep -E '^(net($|/)|crypto/tls)' || true)"
           if [ -n "$NET_DEPS" ]; then
-            echo "ERROR: Network packages detected in dependency graph:"
+            echo "ERROR: Network packages detected in credential/storage layer:"
             echo "$NET_DEPS"
             exit 1
           fi
-          echo "Verified: 0 network packages imported."
+          if grep -rnE 'googleapis\.com|accounts\.google\.com|cloudcode-pa' cmd/ internal/ gui/; then
+            echo "ERROR: Google API endpoint reference detected in source code!"
+            exit 1
+          fi
+          echo "Verified: credential engine has 0 network imports and 0 Google API endpoints."
 
-      - name: Vet & Test
+      - name: Vet & Test Go packages
         shell: bash
         run: |
           go vet ./...
           go test -v ./...
 
-      - name: Build native binaries
+      - name: Build native CLI & GUI
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           if [ "${{ runner.os }}" = "Windows" ]; then
             go build -trimpath -ldflags="-s -w" -o dist/agysw.exe ./cmd/agysw
             go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/agysw-tray.exe ./cmd/agysw-tray
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            bash gui/macos/package.sh 0.0.0-ci dist
           else
-            go build -trimpath -ldflags="-s -w" -o dist/agysw ./cmd/agysw
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libgtk-3-dev libayatana-appindicator3-dev pkg-config dpkg-dev
+            bash gui/linux/package-deb.sh 0.0.0-ci amd64 dist
           fi
-
-  cross-compile:
-    name: Cross-Compile All 6 Targets
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
-      - name: Verify 6-platform CLI & Windows Tray builds
-        run: |
-          set -euo pipefail
-          for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
-            GOOS="${target%/*}"
-            GOARCH="${target#*/}"
-            echo "Building CLI for $GOOS/$GOARCH..."
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o /tmp/agysw-bin ./cmd/agysw
-          done
-          for arch in amd64 arm64; do
-            echo "Building Windows Tray for windows/$arch..."
-            CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath -ldflags="-s -w -H=windowsgui" -o /tmp/agysw-tray.exe ./cmd/agysw-tray
-          done

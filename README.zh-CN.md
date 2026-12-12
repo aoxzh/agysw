@@ -1,15 +1,15 @@
 <p align="center">
-  <img src="assets/icon.png" width="108" height="108" alt="agysw 图标 — 纯离线跨平台 Google Antigravity 账号切换工具">
+  <img src="assets/icon.png" width="108" height="108" alt="agysw 图标 — 跨平台 Google Antigravity 账号切换工具">
 </p>
 
 <h1 align="center">agysw</h1>
 
 <p align="center">
-  <strong>纯离线跨平台 Google Antigravity 账号切换工具（同步 <code>agy</code> CLI 与桌面端），支持 Windows / macOS / Linux。</strong>
+  <strong>跨平台 Google Antigravity 账号切换工具（同步 <code>agy</code> CLI 与桌面端），提供 Windows / macOS / Linux 三端原生托盘与菜单栏界面。</strong>
 </p>
 
 <p align="center">
-  零网络请求 &middot; 零第三方依赖 &middot; 不查配额 &middot; 不走反代 &middot; 不提取官方 OAuth 密钥
+  凭据层纯离线 &middot; 零 Google API 调用 &middot; 零 Go 第三方依赖 &middot; 不查配额 &middot; 不走反代 &middot; 不提取官方 OAuth 密钥
 </p>
 
 <p align="center">
@@ -23,146 +23,151 @@
   <a href="https://github.com/aoxzh/agysw/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/aoxzh/agysw/ci.yml?branch=main&style=flat-square&label=CI%20%28Win%20%7C%20macOS%20%7C%20Linux%29" alt="CI 状态"></a>
   <a href="https://github.com/aoxzh/agysw/releases"><img src="https://img.shields.io/github/v/release/aoxzh/agysw?style=flat-square&color=2563eb" alt="最新版本"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-475569?style=flat-square" alt="支持平台">
-  <img src="https://img.shields.io/badge/网络包导入-0-16a34a?style=flat-square" alt="零网络包">
-  <img src="https://img.shields.io/badge/第三方依赖-0-16a34a?style=flat-square" alt="零外部依赖">
+  <img src="https://img.shields.io/badge/Google%20API%20调用-0-16a34a?style=flat-square" alt="零 Google API 调用">
+  <img src="https://img.shields.io/badge/Go%20第三方依赖-0-16a34a?style=flat-square" alt="零第三方依赖">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6?style=flat-square" alt="MIT 协议"></a>
 </p>
 
 ---
 
-**agysw** 让你在自己的多个 Google Antigravity 账号（例如个人号、工作号、Google Cloud 按量计费项目）之间**一键切换**，同时同步 **Antigravity CLI (`agy`) 与桌面端 (`Antigravity App`)**，告别反复登出登录；同时坚持**绝不在官方运行时之外调用任何 Google API**。
-
-项目架构参考 [burakdede/aisw](https://github.com/burakdede/aisw) 的纯离线凭据快照设计，交互参考 [missuo/agyx](https://github.com/missuo/agyx) 的菜单栏浮窗体验；全部代码仅依赖 Go 标准库与操作系统原生 API，**0 第三方依赖、0 网络包导入**。
+**agysw** 让你在自己的多个 Google Antigravity 账号（个人号、工作号、Google Cloud 按量计费项目）之间**一键切换**，同时同步 **Antigravity CLI (`agy`) 与桌面端 (`Antigravity App`)**，覆盖 **Windows / macOS / Linux** 三大系统，告别反复登出登录，且**绝不在官方运行时之外调用任何 Google API**。
 
 <p align="center">
   <table>
     <tr>
-      <td align="center"><img src="assets/screenshots/panel-zh-dark.png" width="360" alt="agysw Windows 11 系统托盘浮窗深色模式"><br/><sub><b>Windows 11 托盘浮窗（深色）</b></sub></td>
-      <td align="center"><img src="assets/screenshots/panel-zh-light.png" width="360" alt="agysw Windows 11 系统托盘浮窗浅色模式"><br/><sub><b>Windows 11 托盘浮窗（浅色）</b></sub></td>
+      <td align="center"><img src="assets/screenshots/panel-zh-dark.png" width="360" alt="agysw 原生托盘浮窗深色模式"><br/><sub><b>原生托盘浮窗（深色）</b></sub></td>
+      <td align="center"><img src="assets/screenshots/panel-zh-light.png" width="360" alt="agysw 原生托盘浮窗浅色模式"><br/><sub><b>原生托盘浮窗（浅色）</b></sub></td>
     </tr>
   </table>
 </p>
 
-## 为什么选择 agysw？（横向对比）
+## 为什么选择 agysw？
 
-市面上绝大多数 Antigravity 多账号工具都会扫描官方 `agy` 二进制提取 Google 内置 OAuth `client_id`/`client_secret`，在第三方程序里直连未公开配额接口（`daily-cloudcode-pa.googleapis.com`）甚至搭建本地反代——这明确踩中了 Google Antigravity 服务条款关于“禁止在官方运行时之外使用 OAuth 凭证”的红线。**`agysw` 刻意不做配额查询、不做反代、不发任何网络请求**，把所有登录与请求 100% 留给原版官方客户端。
+市面上大多数 Antigravity 账号套件会扫描官方 `agy` 二进制提取 Google 内置 OAuth `client_id`/`client_secret`，在第三方软件里直连未公开配额接口甚至运行本地反代——这明确违反 Google Antigravity 服务条款。**`agysw` 刻意不做配额查询与反代**，所有 OAuth 凭证与请求 100% 留在本地系统凭据库和原版官方客户端内。
 
-| 工具 | 支持平台 | 网络请求 | 提取官方 OAuth 密钥 | 本地反代 | 同步 CLI + 桌面端 | 原生托盘 / 菜单栏 UI |
+| 方案类型 | 支持平台 | Google API / 查配额 | 提取官方 OAuth 密钥 | 本地反代 | 同步 CLI + 桌面端 | 原生托盘 / 菜单栏 UI |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **agysw**（本项目） | **Windows / macOS / Linux** | **0（CI 自动强制校验）** | **否** | **否** | **是** | **Windows 11 Fluent 浮窗**（约 3 MB） |
-| [burakdede/aisw](https://github.com/burakdede/aisw) | Windows / macOS / Linux | 0 | 否 | 否 | 仅 CLI | 无（纯 CLI） |
-| [missuo/agyx](https://github.com/missuo/agyx) | 仅 macOS 15+ | 有（OAuth + 查配额） | 是（扫描 `agy`） | 否 | 仅 CLI | macOS 菜单栏 |
-| 各类反代 / 管理器套件 | Windows / macOS / Linux | 有（OAuth + 配额 + 转发） | 是 | 是 | 不一 | Tauri / Electron |
+| **agysw** | Windows / macOS / Linux | **否（0 Google 调用）** | **否** | **否** | **是** | **三端原生**（Win32 / SwiftUI / GTK3） |
+| 反代 / 综合管理套件 | Windows / macOS / Linux | 是（OAuth + 配额 + 转发） | 是 | 是 | 不一 | Tauri / Electron |
 
 ## 核心特性
 
-- **100% 纯离线、零第三方依赖**：全项目不导入 `net`、`net/http` 或 `crypto/tls`。每次 GitHub Actions CI 都会自动校验依赖树，只要出现任何网络包或外部模块即直接失败。
-- **CLI 与桌面端同步切换**：写入共享的系统密钥环槽位（`gemini` / `antigravity`），同步 CLI `~/.gemini/antigravity-cli/settings.json`（自动区分个人账号与 GCP 项目模式）以及桌面端 `app_storage.json` 与 `credential-user-scope`。
-- **桌面端优雅重启**：切换时若桌面端正在运行，先礼貌关闭窗口（Windows 发送 `WM_CLOSE`，macOS/Linux 发送 `SIGTERM`），等待内置 `language_server` 完全退出后再原子同步并自动重启（可在选项里关闭，或 CLI 传 `--no-relaunch`）。
-- **自动回存刷新后的 Token 与滚动备份**：从账号 A 切到账号 B 前，自动把官方客户端在后台为账号 A 刷新过的新鲜 Token 回存到保险库，并在写入前自动做加密滚动备份；写失败自动回滚。
-- **原生 Windows 11 系统托盘浮窗（`agysw-tray.exe`）**：
-  - 约 3 MB 独立原生 Win32 程序，无 Electron、无 WebView2，秒开低内存。
-  - 自动跟随 Windows 11 深色/浅色主题，原生 DWM 圆角阴影与高 DPI ClearType 锐利字体。
-  - 后台纯本地监听（仅查系统凭据时间戳），支持类似 `agyx` 的账号锁定（防旧 `agy` 终端后台刷新覆写）与新登录账号自动导入。
-  - 原生支持**中英双语实时切换**、默认邮箱脱敏（`al*****en@gmail.com`）、卡片右键快捷管理（改别名 / 锁定 / 移除）与开机自启。
-- **三端原生凭据保险库**：
-  - **Windows**：Windows 凭据管理器（完全匹配 `zalando/go-keyring` 的 `gemini:antigravity` UTF-8 原始格式）+ DPAPI 加密回退与备份。
-  - **macOS**：通过 `/usr/bin/security` 标准输入操作 macOS 钥匙串（`go-keyring-base64:` 格式，不弹钥匙串授权弹窗、不泄露命令行参数）。
-  - **Linux**：支持 Secret Service（`secret-tool` 兼容 GNOME Keyring / KWallet），无桌面环境下自动透明回退到 `0600` 本地文件。
+- **凭据层纯离线（CI 强制校验）**：所有凭据、密钥环、Token 解析与桌面同步包（`internal/store`、`internal/keyring`、`internal/token`、`internal/desktop`、`internal/wincred`）导入的**网络/TLS 包数量为 0**；CI 同时强制检查 **0 外部 Go 模块** 与 **0 Google API 域名**。
+- **三大系统原生托盘 / 菜单栏界面**：
+  - **Windows 10/11（`agysw-tray.exe`）**：原生 Win32 Fluent 浮窗（约 3.5 MB，无 Electron / WebView2），支持 DWM 圆角、自动深浅色、高 DPI ClearType 字体。
+  - **macOS 13+（`Agysw.app` / `.dmg` 安装包）**：原生通用版（Apple Silicon + Intel）SwiftUI / AppKit 菜单栏浮窗，内置通用版 `agysw` CLI。
+  - **Linux（`agysw-tray` / `.deb` 安装包）**：原生 GTK3 + Ayatana AppIndicator3 托盘与浮窗面板（约 50 KB）。
+- **CLI 与桌面端同步切换**：原子更新系统共享槽位（`gemini` / `antigravity`）、同步 CLI `~/.gemini/antigravity-cli/settings.json`（个人号与 GCP 项目自动切换）与桌面端 `app_storage.json` / `credential-user-scope`，支持桌面端优雅关闭并自动重启生效。
+- **自动回存刷新 Token 与锁定守护**：每次切号前自动将旧账号已刷新的 Token 回存并加密备份；后台纯本地监听凭据变动，防旧 `agy` 终端刷新覆写锁定账号，新登录账号自动导入。
+- **直连 GitHub Releases 检测更新 + 询问后无感更新**：仅直连本仓库 GitHub Releases 检查新版，弹出更新提示条与确认对话框，用户同意后自动下载并校验 `SHA256SUMS.txt` 无感替换重启，**绝不触碰已保存的账号和登录凭证**。
+- **中英双语自适应** & **默认邮箱脱敏**（`al*****en@gmail.com`）。
 
 ## 快速安装
 
-### Windows（PowerShell 一键安装 CLI + 托盘界面）
+### Windows（PowerShell 一键安装 CLI + Fluent 托盘）
 
 ```powershell
 irm https://raw.githubusercontent.com/aoxzh/agysw/main/scripts/install.ps1 | iex
 ```
 
-或直接前往 [GitHub Releases](https://github.com/aoxzh/agysw/releases) 下载 `agysw-*-windows-amd64.zip` / `windows-arm64.zip`。
+或前往 [GitHub Releases](https://github.com/aoxzh/agysw/releases) 下载 `agysw-*-windows-amd64.zip` / `windows-arm64.zip`。
 
-### macOS & Linux（一键安装 CLI）
+### macOS（原生菜单栏 App + CLI）
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/aoxzh/agysw/main/scripts/install.sh | bash
-```
+- **图形界面 + CLI（推荐）**：前往 [GitHub Releases](https://github.com/aoxzh/agysw/releases) 下载 `Agysw-*-macos-universal.dmg`，将 **Agysw.app** 拖入 `/Applications` 即可。
+- **仅 CLI**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/aoxzh/agysw/main/scripts/install.sh | bash
+  ```
 
-或前往 [GitHub Releases](https://github.com/aoxzh/agysw/releases) 下载对应平台的 `.tar.gz` 压缩包。
+### Linux（原生 GTK3 托盘 + CLI）
+
+- **Debian / Ubuntu（`.deb` 安装包）**：下载 `agysw-*-linux-amd64.deb` 后执行：
+  ```bash
+  sudo apt install ./agysw-*-linux-amd64.deb
+  ```
+- **通用压缩包 / ARM64 CLI**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/aoxzh/agysw/main/scripts/install.sh | bash
+  ```
 
 ### 本地源码编译（Go 1.24+）
 
 ```powershell
-# Windows（编译 dist\agysw.exe 与 dist\agysw-tray.exe，加 -Install 自动安装并写入用户 PATH）
+# Windows（生成 dist\agysw.exe 与 dist\agysw-tray.exe；加 -Install 自动安装到 %LOCALAPPDATA%\agysw）
 .\build.ps1 -Install
 ```
 
 ```bash
-# macOS / Linux
-go build -trimpath -ldflags="-s -w" -o agysw ./cmd/agysw
+# macOS 通用版 .dmg/.zip（需安装 Xcode Command Line Tools）
+bash gui/macos/package.sh 0.2.0 dist
+
+# Linux .deb + .tar.gz（需 libgtk-3-dev 与 libayatana-appindicator3-dev）
+bash gui/linux/package-deb.sh 0.2.0 amd64 dist
 ```
 
 ## 上手使用
 
-### 1. 导入 / 添加账号（全程走官方登录）
+### 1. 保存账号（全程走官方登录）
 
-**方式一：直接导入当前已登录账号**
 ```bash
-# 在官方 Antigravity 桌面端或 agy 登录账号 A 后运行：
+# 方式一：直接导入当前已在官方 Antigravity 桌面端或 agy 登录的账号
 agysw capture --alias work
-```
 
-**方式二：通过 `agysw add` 调用官方 `agy` 添加新账号**
-```bash
+# 方式二：备份当前账号并启动官方 agy 登录第二个账号（中途取消会自动无损恢复原账号）
 agysw add --alias personal
 ```
-`agysw add` 会先备份原账号、临时清空槽位、启动**原版官方 `agy`** 走浏览器登录流程，退出 `agy` 后自动保存到保险库；若中途取消，会自动无损恢复原账号。
 
-### 2. 一键切换
+### 2. 一键切换与更新
 
 ```bash
 agysw ls                         # 列出已保存账号 (* 为当前生效，加 --full 显示完整邮箱)
-agysw use work                   # 同步切换 CLI 与桌面端到 work（简写：agysw work）
+agysw use work                   # 同步切换 CLI 与桌面端（简写：agysw work）
 agysw next                       # 快速切换到下一个账号
-agysw use work --no-relaunch     # 仅切换凭据，不重启正在运行的桌面端
+agysw use work --no-relaunch     # 仅切凭据，不重启正在运行的桌面端
 agysw use work --cli-only        # 仅更新共享凭据与 CLI settings.json
 agysw alias work company         # 修改别名（省略第二个参数则清除）
 agysw rm company                 # 从 agysw 移除（不会登出官方客户端当前会话）
-agysw status                     # 查看当前账号、锁定状态、桌面端状态与目录路径
+agysw status                     # 查看当前账号、锁定状态、桌面端状态与路径
 agysw pin on|off                 # 开启/关闭账号锁定守护
-agysw lang auto|en|zh            # 切换 CLI 与托盘界面语言
-agysw tray                       # 启动 Windows 11 系统托盘浮窗
+agysw lang auto|en|zh            # 切换 CLI 与图形界面语言
+agysw update                     # 检查 GitHub Releases 新版并询问后无感更新
+agysw tray                       # 启动系统托盘 / 菜单栏界面
 ```
 
-## 自己动手验证“零网络 / 零依赖”
-
-无需轻信说明，拉取源码后直接用三条命令即可复现验证：
+## 自行验证安全隔离
 
 ```bash
-# 1. 验证只有本地模块，没有任何第三方 Go 依赖
+# 1. 验证 0 第三方 Go 依赖模块
 go list -m all
 
-# 2. 验证整个依赖树中不含任何 net / net/http / crypto/tls 包（输出应为空）
-go list -f '{{range .Deps}}{{println .}}{{end}}' ./... | sort -u | grep -E '^(net($|/)|crypto/tls)'
+# 2. 验证所有凭据/存储核心包不导入任何 net / net/http / crypto/tls（输出应为空）
+go list -f '{{range .Deps}}{{println .}}{{end}}' ./internal/store ./internal/keyring ./internal/token ./internal/desktop | sort -u | grep -E '^(net($|/)|crypto/tls)'
 
-# 3. 运行全套隔离测试（绝不修改本机真实凭据或运行中的 Antigravity 进程）
+# 3. 验证源码中不包含任何 Google API 域名（输出应为空）
+grep -rnE 'googleapis\.com|accounts\.google\.com|cloudcode-pa' cmd/ internal/ gui/
+
+# 4. 运行全套隔离测试（绝不触碰本机真实凭据或运行中的 Antigravity）
 go test -v ./...
 ```
 
 ## 常见问题（FAQ）
 
-### `agysw` 安全吗？会不会把我的 Google OAuth Token 发到别的地方？
-不会。`agysw` **完全没有网络代码**（连 Go 标准库的 `net` / `net/http` 都没导入）、**没有第三方依赖**、**没有后台静默自动更新**。所有账号凭据仅保存在操作系统原生凭据库（Windows 凭据管理器 / DPAPI、macOS 钥匙串、Linux Secret Service）中。详见 [SECURITY.md](SECURITY.md)。
+### `agysw` 安全吗？它会发什么网络请求？
+所有凭据读写、密钥环操作、Token 解析与桌面同步包均**不导入任何网络包**。唯一联网的模块是独立的 `internal/updater`，仅用于直连 `https://api.github.com/repos/aoxzh/agysw/releases/latest` 检查新版本，更新前**一定会弹窗/提示征求你的同意**并强制校验 `SHA256SUMS.txt`，绝不上传任何 OAuth Token 或个人数据。详见 [SECURITY.md](SECURITY.md)。
 
 ### 使用 `agysw` 会违反 Google Antigravity 政策吗？
-Google [Antigravity 服务条款](https://antigravity.google/terms) 明确禁止在官方运行时之外直接使用 Antigravity OAuth Token、禁止反代、禁止多人共享/拼车。与市面上的配额监控器和反代工具不同，`agysw` **绝不提取官方 OAuth 密钥、绝不自己刷新 Token、绝不向 Google 发请求**，所有登录与推理请求 100% 在未修改的官方客户端内完成。请仅用于管理你自己合法拥有的账号，不要进行高频自动化轮换以规避使用限额。
+Google [Antigravity 服务条款](https://antigravity.google/terms) 禁止在官方运行时之外直接使用 OAuth 凭证、禁止反代与多人拼车共享。`agysw` **绝不提取官方 OAuth 密钥、绝不自己刷新 Token、绝不向 Google 发请求**，所有认证与推理 100% 在原版官方客户端内完成。请仅用于管理你自己合法拥有的账号，避免高频自动轮换。
 
-### 为什么不做“实时查看每个账号剩余额度（5 小时 / 周配额）”？
-要查看未登录账号的实时额度，第三方程序就必须拿着 OAuth Token 在官方运行时之外直连 Google 内部接口（`daily-cloudcode-pa.googleapis.com`），这会直接触犯服务条款。`agysw` 主动舍弃该功能以换取 100% 离线与纯净合规；切号后直接用官方的 `agy /usage` 或在桌面端里查看额度即可。
+### 为什么不做“实时显示剩余额度（5 小时 / 周配额）”？
+查询未登录账号的额度必须在官方运行时之外拿 OAuth Token 直连 Google 内部配额接口，会触犯条款红线。`agysw` 主动舍弃该功能，确保凭据层 100% 离线；切号后直接用官方 `agy /usage` 或桌面端查看额度即可。
 
-### 它是如何同时切换 `agy` CLI 和 Antigravity 桌面端的？
-Antigravity 2.x 的 CLI 与桌面端底层共用同一套系统密钥环槽位（`gemini` / `antigravity`）。切换时，`agysw` 会原子更新共享凭据槽位、同步 CLI `settings.json`（个人号与 GCP 按量项目配置）、清理旧的 `credential-user-scope`、更新桌面端 `app_storage.json` 登录元数据，并在桌面端运行时按需优雅重启，让内置 `language_server` 立刻加载新账号。
+### 它是如何同时切换 `agy` CLI 和桌面端的？
+Antigravity 2.x 的 CLI 与桌面端共用系统密钥环槽位（`gemini` / `antigravity`）。切换时 `agysw` 原子更新共享槽位、同步 CLI `settings.json`、清理旧 `credential-user-scope`、更新 `app_storage.json` 登录元数据，并按需优雅重启桌面端使内置 `language_server` 立刻生效。
 
-### 支持哪些操作系统？
-`agysw` CLI 原生零 CGO 编译支持 **Windows（amd64 / arm64）**、**macOS（arm64 / amd64）** 与 **Linux（amd64 / arm64）**；原生 Windows 11 Fluent 风格系统托盘浮窗（`agysw-tray.exe`）专为 **Windows 10/11** 打造。
+## 致谢与灵感
+
+Inspired by the offline credential-snapshot architecture of [burakdede/aisw](https://github.com/burakdede/aisw) and the clean menu-bar workflow of [missuo/agyx](https://github.com/missuo/agyx), `agysw` is written in pure Go standard library + native OS APIs with zero third-party Go modules and zero network packages in the credential layer.
 
 ## 开源协议
 

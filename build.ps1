@@ -18,12 +18,13 @@ if ($windres) {
     Pop-Location
 }
 
-Write-Host '[2/4] Running tests & zero-network audit...'
+Write-Host '[2/4] Running tests & offline credential-engine audit...'
 go vet ./...
 go test ./...
-$netDeps = go list -f '{{range .Deps}}{{println .}}{{end}}' ./... | Sort-Object -Unique | Where-Object { $_ -match '^net($|/)|^crypto/tls' }
-if ($netDeps) {
-    throw "Zero-network audit failed! Unexpected network packages: $($netDeps -join ', ')"
+$credNetDeps = go list -f '{{range .Deps}}{{println .}}{{end}}' ./internal/store ./internal/keyring ./internal/token ./internal/desktop ./internal/wincred |
+    Sort-Object -Unique | Where-Object { $_ -match '^net($|/)|^crypto/tls' }
+if ($credNetDeps) {
+    throw "Offline credential audit failed! Unexpected network packages: $($credNetDeps -join ', ')"
 }
 
 Write-Host '[3/4] Building agysw.exe (CLI)...'

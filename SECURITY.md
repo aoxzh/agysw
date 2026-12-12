@@ -1,18 +1,19 @@
 # Security & Trust Model
 
-`agysw` is designed around **minimal privilege, zero network surface, and full auditability**.
+`agysw` is engineered around **architectural isolation, zero Google API calls, zero third-party Go dependencies, and user-confirmed verified updates**.
 
 ## Core Security Invariants
 
-1. **Zero Network Code (CI-Enforced)**:
-   - `agysw` never imports `net`, `net/http`, `net/url` HTTP transports, or `crypto/tls`.
-   - Every CI build on Windows, macOS, and Linux runs an automated check over `go list -f '{{range .Deps}}...' ./...` and fails immediately if any network or TLS package appears anywhere in the dependency tree.
-2. **Zero Third-Party Dependencies (CI-Enforced)**:
-   - `go.mod` contains zero `require` directives. Only the Go standard library and OS-provided system APIs are used.
-3. **No Auto-Updater**:
-   - `agysw` never silently downloads or executes binaries in the background. Users explicitly verify `SHA256SUMS.txt` or build from source.
-4. **No OAuth Client Extraction**:
-   - `agysw` never reads, scans, or patches the official `agy` binary to extract Google OAuth `client_id` or `client_secret` values. All sign-ins happen inside the unmodified official Antigravity CLI or Desktop App.
+1. **Offline Credential Engine (CI-Enforced)**:
+   - Every package that reads, parses, or writes credentials (`internal/store`, `internal/keyring`, `internal/token`, `internal/desktop`, `internal/wincred`) imports **zero** `net`, `net/http`, or `crypto/tls` packages.
+   - Every CI run on Windows, macOS, and Linux verifies this via `go list` and fails immediately if any network package enters the credential layer.
+2. **Zero Google API Calls (CI-Enforced)**:
+   - `agysw` never extracts Google OAuth `client_id` or `client_secret` from `agy`, never refreshes tokens itself, and never connects to any Google domain (`googleapis.com`, `accounts.google.com`, `cloudcode-pa`).
+3. **Zero Third-Party Go Dependencies (CI-Enforced)**:
+   - `go.mod` contains zero `require` directives. Only the Go standard library and OS-provided APIs are used.
+4. **Scoped, User-Confirmed, SHA-256 Verified Updates (`internal/updater`)**:
+   - The sole network component connects **only** to `https://api.github.com/repos/aoxzh/agysw/releases/latest` and `https://github.com/aoxzh/agysw/releases/download/...` (strictly HTTPS, redirecting only to GitHub's official release asset hosts).
+   - Updates are **never installed silently without asking**: the CLI and Tray UIs prompt the user for confirmation before downloading, verify the archive against `SHA256SUMS.txt`, and atomically swap binaries without touching saved credentials or `config.json`.
 5. **No Sandbox Bypass**:
    - `agysw` never modifies `permissions.allow` or injects `BypassSandbox` rules into Antigravity's settings.
 
@@ -26,10 +27,10 @@ Non-secret account metadata (email, alias, auth method, preferences) is stored i
 | **macOS** | macOS Keychain (`gemini` / `antigravity` via `/usr/bin/security -i` stdin) | macOS Keychain (`agysw` / `<id>` via stdin, never in `ps` args) | Rolling 5 `0600` files in `~/Library/Application Support/agysw/backups/` |
 | **Linux** | Secret Service (`secret-tool`, attributes `service=gemini`, `username=antigravity`) or `0600` fallback file | Secret Service (`service=agysw`, `username=<id>`) or `0600` file in `$XDG_CONFIG_HOME/agysw/vault/` | Rolling 5 `0600` files in `$XDG_CONFIG_HOME/agysw/backups/` |
 
-## Responsible Use & Google Policy Compliance
+## Responsible Use
 
-`agysw` is intended solely for managing your own legitimately owned Google Antigravity accounts locally without repeatedly signing out and back in. Do not use it to pool, share, or resell accounts across multiple users, or to automate rapid cycling to bypass usage limits.
+`agysw` is intended solely for managing your own legitimately owned Google Antigravity accounts locally without repeatedly signing out and back in. Do not use it to pool, share, or resell accounts across users, or to automate rapid rotation to circumvent usage limits.
 
 ## Reporting a Vulnerability
 
-Please open a private security advisory on GitHub Security Advisories or contact the maintainer via GitHub (`@aoxzh`).
+Please open a private security advisory on GitHub Security Advisories or contact `@aoxzh`.

@@ -185,6 +185,7 @@ const (
 	hitCaptureUnknown
 	hitAddAccount
 	hitCaptureBtn
+	hitUpdateBanner
 )
 
 type hitTarget struct {
@@ -204,6 +205,7 @@ type panelModel struct {
 	MaskEmails       bool
 	DesktopInstalled bool
 	DesktopRunning   bool
+	UpdateVersion    string // non-empty when a newer GitHub release is available
 	BusyText         string
 	FlashText        string
 	HoverKind        hitKind
@@ -592,6 +594,9 @@ func computePanelLogicalHeight(m panelModel) int {
 	if m.LiveUnknown {
 		h += 42 + 10
 	}
+	if m.UpdateVersion != "" {
+		h += 38 + 10
+	}
 	h += 1 + 12 + 36 + 10 + 18 + 12 // divider + gap + footer buttons + gap + trust footer + bottom pad
 	return h
 }
@@ -851,6 +856,28 @@ func renderPanel(m panelModel, dark bool, scale float64) (*dibCanvas, []hitTarge
 		y += bh + 10
 	}
 
+	// 3b. Optional GitHub Update Available Banner
+	if m.UpdateVersion != "" {
+		bg := pal.ActivePillBg
+		bdr := pal.ActivePillTxt
+		if m.HoverKind == hitUpdateBanner {
+			bg = pal.BannerHover
+			bdr = pal.BannerBorder
+		}
+		const uh = 38.0
+		c.drawRoundedRect(c.sc(pad), c.sc(y), c.sc(cardW), c.sc(uh), c.sc(10), bg, &bdr, c.sc(1))
+		hits = append(hits, hitTarget{
+			kind: hitUpdateBanner,
+			rect: winRect{Left: int32(c.si(pad)), Top: int32(c.si(y)), Right: int32(c.si(pad + cardW)), Bottom: int32(c.si(y + uh))},
+		})
+		updTxt := i18n.Pick(m.Lang,
+			"↑  Update available: v"+m.UpdateVersion+" — Click to update",
+			"↑  发现新版本 v"+m.UpdateVersion+" — 点击无感更新",
+		)
+		c.drawText(updTxt, c.sc(pad+12), c.sc(y), c.sc(cardW-24), c.sc(uh), fBtn, pal.ActivePillTxt, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
+		y += uh + 10
+	}
+
 	// 4. Hairline Divider
 	c.drawRoundedRect(c.sc(pad), c.sc(y), c.sc(cardW), c.sc(1), 0, pal.Divider, nil, 0)
 	y += 1 + 12
@@ -889,7 +916,7 @@ func renderPanel(m panelModel, dark bool, scale float64) (*dibCanvas, []hitTarge
 	y += btnH + 10
 
 	// 6. Micro Trust Bar
-	trustTxt := i18n.Pick(m.Lang, "100% Offline  ·  Zero Proxy  ·  CLI & Desktop Sync", "纯离线本地切换  ·  零网络请求  ·  同步 CLI 与桌面端")
+	trustTxt := i18n.Pick(m.Lang, "Offline Vault  ·  Zero Proxy  ·  CLI & Desktop Sync", "凭据层纯离线  ·  零反代  ·  同步 CLI 与桌面端")
 	c.drawText(trustTxt, c.sc(pad), c.sc(y), c.sc(cardW), c.sc(18), fMicro, pal.TextMuted, dtCenter|dtVCenter|dtSingleLine)
 
 	c.fixOpaqueAlpha()

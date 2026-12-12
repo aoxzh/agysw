@@ -2,14 +2,18 @@
 
 All notable changes to `agysw` are documented in this file.
 
+## [v0.2.0] - 2026-12-12
+
+### Added
+- **Native macOS Menu Bar App (`Agysw.app`)**: Universal Apple Silicon + Intel SwiftUI/AppKit menu bar popover bundling the universal `agysw` CLI, packaged via CI into `Agysw-*-macos-universal.dmg` and `.zip`.
+- **Native Linux System Tray App (`agysw-tray`)**: Lightweight GTK3 + Ayatana AppIndicator3 tray & floating switcher panel packaged via CI into `agysw-*-linux-amd64.deb` and `.tar.gz`.
+- **User-Confirmed Seamless GitHub Releases Updater (`internal/updater` & `agysw update`)**:
+  - Connects strictly to `aoxzh/agysw` GitHub Releases, displays an update banner in the tray UI and prompts the user before updating, verifies `SHA256SUMS.txt`, and seamlessly replaces binaries & relaunches without touching saved accounts or logins.
+- **CLI JSON & GUI Bridge Commands**: `agysw state --json`, `agysw ls --json`, `agysw config set`, `agysw watch-once --json`, and `agysw update [--check] [--yes] [--json]`.
+- **3-OS Native Release Pipeline**: GitHub Actions builds and publishes Windows (`.zip`), macOS (`.dmg` + `.zip` + CLI `.tar.gz`), and Linux (`.deb` + `.tar.gz`) installers with unified `SHA256SUMS.txt` and CI-enforced offline credential engine isolation.
+
 ## [v0.1.0] - 2026-12-12
 
 ### Added
-- **Cross-platform CLI (`agysw`)** for Windows (`amd64`/`arm64`), macOS (`arm64`/`amd64`), and Linux (`amd64`/`arm64`) with zero external dependencies and zero network imports.
-- **Unified Antigravity CLI (`agy`) + Desktop App switching**: synchronizes the shared OS keyring slot (`gemini`/`antigravity`), CLI `settings.json` (consumer & GCP PayGo modes), and Desktop `app_storage.json` + `credential-user-scope` with graceful stop & relaunch.
-- **Native Windows 11 Fluent System Tray Flyout (`agysw-tray.exe`)**:
-  - Pure Win32 + SDF/ClearType rendering (~3 MB, zero Electron/WebView2).
-  - Automatic Windows 11 Light/Dark theme detection, DWM rounded corners, Per-Monitor HiDPI scaling, and custom Nano Banana squircle app icon.
-  - One-click account cards, right-click card actions (alias/pin/remove), local background pin watcher, email masking by default, and Windows startup registration.
-- **Bilingual EN / 简体中文 UI & CLI** with automatic OS locale detection and live language switching.
-- **GitHub Actions CI & Release workflows** enforcing the zero-dependency and zero-network gate across Windows, macOS, and Linux, publishing 6 platform archives with `SHA256SUMS.txt`.
+- Cross-platform CLI (`agysw`) for Windows, macOS, and Linux with unified Antigravity CLI (`agy`) + Desktop App switching.
+- Native Windows 11 Fluent Design system tray flyout (`agysw-tray.exe`) with automatic Light/Dark mode, DWM rounded corners, HiDPI ClearType rendering, and bilingual EN/简体中文 UI.

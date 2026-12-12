@@ -34,6 +34,15 @@ tar -xzf "${TMP_DIR}/agysw.tar.gz" -C "$TMP_DIR"
 mkdir -p "$INSTALL_DIR"
 install -m 755 "${TMP_DIR}/agysw" "${INSTALL_DIR}/agysw"
 echo "Installed agysw to ${INSTALL_DIR}/agysw"
+
+if [ -f "${TMP_DIR}/agysw-tray" ]; then
+  install -m 755 "${TMP_DIR}/agysw-tray" "${INSTALL_DIR}/agysw-tray"
+  echo "Installed agysw-tray to ${INSTALL_DIR}/agysw-tray"
+fi
+if [ -f "${TMP_DIR}/icon.png" ]; then
+  install -m 644 "${TMP_DIR}/icon.png" "${INSTALL_DIR}/icon.png"
+fi
+
 if ! command -v agysw >/dev/null 2>&1; then
   echo "Add ${INSTALL_DIR} to your PATH to run 'agysw' from anywhere."
 fi

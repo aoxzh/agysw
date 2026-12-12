@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -12,18 +14,19 @@ import (
 	"agysw/internal/i18n"
 	"agysw/internal/store"
 	"agysw/internal/token"
+	"agysw/internal/updater"
 )
 
-// version is overridden at build time via -ldflags "-X main.version=v0.1.0".
-var version = "0.1.0"
+// version is overridden at build time via -ldflags "-X main.version=0.2.0".
+var version = "0.2.0"
 
 func usageText(lang i18n.Lang) string {
 	if lang == i18n.LangZH {
-		return `agysw — 纯离线跨平台 Google Antigravity 账号切换工具 (Windows / macOS / Linux)
-零网络请求 · 零外部依赖 · 不查配额 · 不走反代 · 不提取官方 OAuth 密钥
+		return `agysw — 跨平台 Google Antigravity 账号切换工具 (Windows / macOS / Linux)
+凭据层零网络请求 · 零外部依赖 · 不查配额 · 不走反代 · 不提取官方 OAuth 密钥
 
 用法:
-  agysw [ls] [--full]                   列出已保存的账号 (* 为当前生效账号)
+  agysw [ls] [--full] [--json]          列出已保存的账号 (* 为当前生效账号)
   agysw capture [--alias 别名]           导入当前已登录的 Antigravity 账号 (别名: import)
   agysw add [--alias 别名]               启动官方 agy 完成登录并保存为新账号 (取消会自动恢复原账号)
   agysw use <账号> [选项]                切换到指定账号，同步 CLI 与桌面端 (别名: switch)
@@ -34,7 +37,8 @@ func usageText(lang i18n.Lang) string {
   agysw status [--full]                 查看当前账号、锁定状态、桌面端运行状态与路径
   agysw pin [on|off|<账号>]             开启/关闭/设置锁定账号 (防后台会话刷新覆写)
   agysw lang [auto|en|zh]               设置界面与 CLI 语言
-  agysw tray                            启动 Windows 系统托盘界面 (agysw-tray.exe)
+  agysw update [--check] [--yes]        检查 GitHub Releases 新版本并询问后无感更新
+  agysw tray                            启动系统托盘 / 菜单栏界面
   agysw version                         显示版本号
 
 <账号> 支持: 序号 (1, 2...)、别名、邮箱、唯一前缀或 next。
@@ -45,11 +49,11 @@ func usageText(lang i18n.Lang) string {
   --cli-only       仅切换共享凭据与 CLI settings.json，不修改桌面端状态文件
 `
 	}
-	return `agysw — 100% offline cross-platform account switcher for Google Antigravity (Windows / macOS / Linux)
-Zero network calls · Zero external deps · No quota polling · No proxy · No OAuth extraction
+	return `agysw — Cross-platform account switcher for Google Antigravity (Windows / macOS / Linux)
+Offline credential engine · Zero external deps · No quota polling · No proxy · No OAuth extraction
 
 Usage:
-  agysw [ls] [--full]                   List saved accounts (* = currently active)
+  agysw [ls] [--full] [--json]          List saved accounts (* = currently active)
   agysw capture [--alias NAME]          Save the currently signed-in Antigravity account (alias: import)
   agysw add [--alias NAME]              Launch official agy to sign in and save a new account
   agysw use <ACCOUNT> [OPTIONS]         Switch CLI & Desktop to ACCOUNT (alias: switch)
@@ -60,7 +64,8 @@ Usage:
   agysw status [--full]                 Show active account, pin state, Desktop state, and paths
   agysw pin [on|off|<ACCOUNT>]          Configure keep-pinned protection against background refreshes
   agysw lang [auto|en|zh]               Set display language (auto, en, zh)
-  agysw tray                            Launch the Windows system tray flyout (agysw-tray.exe)
+  agysw update [--check] [--yes]        Check GitHub Releases and seamlessly update after confirmation
+  agysw tray                            Launch native system tray / menu bar UI
   agysw version                         Print version
 
 ACCOUNT accepts: 1-based index, alias, email, unique prefix, or "next".
@@ -85,6 +90,9 @@ func resolveLang(st *store.Store) i18n.Lang {
 }
 
 func run(args []string) int {
+	if self, err := os.Executable(); err == nil {
+		updater.CleanupOld(filepath.Dir(self))
+	}
 	st := store.NewDefault()
 	lang := resolveLang(st)
 
@@ -128,6 +136,14 @@ func run(args []string) int {
 		return handleErr(cmdPin(st, lang, rest))
 	case "lang", "language":
 		return handleErr(cmdLang(st, lang, rest))
+	case "update":
+		return handleErr(cmdUpdate(lang, rest))
+	case "state":
+		return handleErr(cmdStateJSON(st))
+	case "config":
+		return handleErr(cmdConfig(st, lang, rest))
+	case "watch-once":
+		return handleErr(cmdWatchOnce(st))
 	case "tray":
 		return handleErr(cmdTray(lang))
 	default:
@@ -191,6 +207,11 @@ func cmdList(st *store.Store, lang i18n.Lang, args []string) error {
 		liveEmail = live.Identity.Email
 	}
 
+	if hasFlag(args, "--json") {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(cfg.Accounts)
+	}
 	if len(cfg.Accounts) == 0 {
 		fmt.Println(i18n.Pick(lang, "No saved accounts yet.", "暂无已保存账号。"))
 		if liveEmail != "" {

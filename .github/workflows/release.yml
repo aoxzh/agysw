@@ -6,51 +6,48 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version tag (e.g. v0.1.0)'
+        description: 'Release version tag (e.g. v0.2.0)'
         required: true
 
 permissions:
   contents: write
 
 jobs:
-  verify:
-    name: Pre-Release Audit & Tests
+  meta:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      clean: ${{ steps.ver.outputs.clean }}
+    steps:
+      - id: ver
+        run: |
+          TAG="${{ github.event.inputs.version || github.ref_name }}"
+          [[ "$TAG" == v* ]] || TAG="v$TAG"
+          CLEAN="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "clean=$CLEAN" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows (CLI + Fluent Tray)
+    needs: meta
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
-      - name: Zero-deps & Zero-network Gate
+          cache: false
+
+      - name: Audit & Test
         shell: bash
         run: |
           set -euo pipefail
           test "$(go list -m all | wc -l | tr -d ' ')" -eq 1
-          NET_DEPS="$(go list -f '{{range .Deps}}{{println .}}{{end}}' ./... | sort -u | grep -E '^(net($|/)|crypto/tls)' || true)"
+          NET_DEPS="$(go list -f '{{range .Deps}}{{println .}}{{end}}' ./internal/store ./internal/keyring ./internal/token ./internal/desktop ./internal/wincred | sort -u | grep -E '^(net($|/)|crypto/tls)' || true)"
           test -z "$NET_DEPS"
           go vet ./...
           go test ./...
-
-  build-and-publish:
-    name: Build 3-OS Binaries & Publish Release
-    needs: verify
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
-      - name: Resolve version
-        id: ver
-        shell: pwsh
-        run: |
-          $tag = if ('${{ github.event.inputs.version }}') { '${{ github.event.inputs.version }}' } else { '${{ github.ref_name }}' }
-          if (-not $tag.StartsWith('v')) { $tag = "v$tag" }
-          $clean = $tag.TrimStart('v')
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "clean=$clean" >> $env:GITHUB_OUTPUT
 
       - name: Embed Windows PE icon resource (amd64)
         shell: pwsh
@@ -63,82 +60,138 @@ jobs:
             Pop-Location
           }
 
-      - name: Build all platform release archives
+      - name: Package Windows amd64 & arm64
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = '${{ steps.ver.outputs.clean }}'
+          $ver = '${{ needs.meta.outputs.clean }}'
           $out = Join-Path $PWD 'release-assets'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-
           $env:CGO_ENABLED = '0'
-
-          # Windows archives (CLI + Fluent Tray GUI)
           foreach ($arch in @('amd64', 'arm64')) {
             $stage = Join-Path $out "stage-win-$arch"
             New-Item -ItemType Directory -Force -Path $stage | Out-Null
-            $env:GOOS = 'windows'
-            $env:GOARCH = $arch
+            $env:GOOS = 'windows'; $env:GOARCH = $arch
             go build -trimpath -ldflags="-s -w -X main.version=$ver" -o (Join-Path $stage 'agysw.exe') ./cmd/agysw
             go build -trimpath -ldflags="-s -w -H=windowsgui -X main.version=$ver" -o (Join-Path $stage 'agysw-tray.exe') ./cmd/agysw-tray
             Copy-Item README.md, README.zh-CN.md, LICENSE $stage
-            $zip = Join-Path $out "agysw-$ver-windows-$arch.zip"
-            Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+            Compress-Archive -Path "$stage\*" -DestinationPath (Join-Path $out "agysw-$ver-windows-$arch.zip") -Force
             Remove-Item -Recurse -Force $stage
           }
 
-          # macOS & Linux archives (CLI)
-          foreach ($pair in @(@('darwin', 'arm64'), @('darwin', 'amd64'), @('linux', 'amd64'), @('linux', 'arm64'))) {
-            $goos = $pair[0]
-            $arch = $pair[1]
-            $stage = Join-Path $out "stage-$goos-$arch"
-            New-Item -ItemType Directory -Force -Path $stage | Out-Null
-            $env:GOOS = $goos
-            $env:GOARCH = $arch
-            go build -trimpath -ldflags="-s -w -X main.version=$ver" -o (Join-Path $stage 'agysw') ./cmd/agysw
-            Copy-Item README.md, README.zh-CN.md, LICENSE $stage
-            $tar = Join-Path $out "agysw-$ver-$goos-$arch.tar.gz"
-            tar -czf $tar -C $stage .
-            Remove-Item -Recurse -Force $stage
-          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-windows
+          path: release-assets/*
 
-          # SHA256SUMS.txt
-          Push-Location $out
-          $files = Get-ChildItem -File | Sort-Object Name
-          $lines = foreach ($f in $files) {
-            $h = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower()
-            "$h  $($f.Name)"
-          }
-          Set-Content -Path 'SHA256SUMS.txt' -Value $lines -Encoding ascii
-          Pop-Location
-          Get-ChildItem $out | Select-Object Name, Length
+  build-macos:
+    name: Build macOS (Menu Bar DMG/ZIP + CLI)
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
 
-      - name: Publish GitHub Release
+      - name: Test & Package macOS Universal App + CLI
+        run: |
+          set -euo pipefail
+          go test ./...
+          VER="${{ needs.meta.outputs.clean }}"
+          mkdir -p release-assets
+          bash gui/macos/package.sh "$VER" release-assets
+
+          # Standalone CLI tarballs for arm64 and amd64
+          for arch in arm64 amd64; do
+            STAGE="$(mktemp -d)"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=$VER" -o "$STAGE/agysw" ./cmd/agysw
+            cp README.md README.zh-CN.md LICENSE "$STAGE/"
+            tar -czf "release-assets/agysw-${VER}-darwin-${arch}.tar.gz" -C "$STAGE" .
+            rm -rf "$STAGE"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-macos
+          path: release-assets/*
+
+  build-linux:
+    name: Build Linux (GTK3 Tray DEB/TAR + ARM64 CLI)
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Install GTK3 + Ayatana AppIndicator3 dev packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev libayatana-appindicator3-dev pkg-config dpkg-dev
+
+      - name: Test & Package Linux DEB + Tarballs
+        run: |
+          set -euo pipefail
+          go test ./...
+          VER="${{ needs.meta.outputs.clean }}"
+          mkdir -p release-assets
+          bash gui/linux/package-deb.sh "$VER" amd64 release-assets
+
+          # ARM64 CLI tarball
+          STAGE="$(mktemp -d)"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w -X main.version=$VER" -o "$STAGE/agysw" ./cmd/agysw
+          cp README.md README.zh-CN.md LICENSE "$STAGE/"
+          tar -czf "release-assets/agysw-${VER}-linux-arm64.tar.gz" -C "$STAGE" .
+          rm -rf "$STAGE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-linux
+          path: release-assets/*
+
+  publish:
+    name: Checksums & Publish GitHub Release
+    needs: [meta, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
         run: |
-          $tag = '${{ steps.ver.outputs.tag }}'
-          $notes = @"
-          ## agysw $tag
+          set -euo pipefail
+          TAG="${{ needs.meta.outputs.tag }}"
+          cd all-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
-          100% offline cross-platform account switcher for Google Antigravity (\`agy\` CLI & Desktop App) — zero network calls, zero proxy, zero external dependencies.
+          cat > /tmp/release-notes.md <<EOF
+          ## agysw ${TAG}
 
-          纯离线跨平台 Google Antigravity 账号切换工具（同步 \`agy\` CLI 与桌面端），零网络请求、零反代、零外部依赖。
+          Cross-platform account switcher for Google Antigravity (\`agy\` CLI & Desktop App) across **Windows, macOS, and Linux** — offline credential engine, zero proxy, zero OAuth extraction, with native tray / menu bar UIs and SHA-256 verified seamless GitHub updates.
 
-          ### Downloads / 下载说明
-          - **Windows (x64 / ARM64)**: Download \`agysw-*-windows-*.zip\` (includes both \`agysw.exe\` CLI and \`agysw-tray.exe\` native Windows 11 Fluent system tray app)
-          - **macOS (Apple Silicon / Intel)**: Download \`agysw-*-darwin-*.tar.gz\`
-          - **Linux (x64 / ARM64)**: Download \`agysw-*-linux-*.tar.gz\`
+          跨平台 Google Antigravity 账号切换工具（同步 \`agy\` CLI 与桌面端），支持 **Windows / macOS / Linux** 原生托盘与菜单栏界面，凭据层纯离线零网络调用，支持直连 GitHub Releases 的 SHA-256 校验与确认后无感更新。
 
-          ### Verification / 校验
-          Check \`SHA256SUMS.txt\` to verify download integrity.
-          "@
-          $assets = Get-ChildItem -Path 'release-assets' -File | Select-Object -ExpandProperty FullName
-          $exists = gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release edit $tag --title "agysw $tag" --notes $notes
-            gh release upload $tag @assets --clobber
-          } else {
-            gh release create $tag @assets --title "agysw $tag" --notes $notes
-          }
+          ### Downloads / 下载安装包
+          - **Windows (x64 / ARM64)**: \`agysw-*-windows-*.zip\` — CLI (\`agysw.exe\`) + Native Windows 11 Fluent Tray (\`agysw-tray.exe\`)
+          - **macOS (Universal Apple Silicon + Intel)**: \`Agysw-*-macos-universal.dmg\` / \`.zip\` — Native SwiftUI Menu Bar App (\`Agysw.app\`, bundles \`agysw\` CLI), plus standalone CLI \`.tar.gz\`
+          - **Linux (x64 / ARM64)**: \`agysw-*-linux-amd64.deb\` & \`.tar.gz\` — CLI (\`agysw\`) + Native GTK3/AppIndicator3 Tray (\`agysw-tray\`), plus ARM64 CLI \`.tar.gz\`
+
+          ### Verification / 完整性校验
+          Verify downloaded archives against \`SHA256SUMS.txt\`.
+          EOF
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "${{ github.repository }}" --title "agysw $TAG" --notes-file /tmp/release-notes.md
+            gh release upload "$TAG" --repo "${{ github.repository }}" * --clobber
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" * --title "agysw $TAG" --notes-file /tmp/release-notes.md
+          fi

@@ -19,10 +19,11 @@ import (
 	"agysw/internal/i18n"
 	"agysw/internal/store"
 	"agysw/internal/token"
+	"agysw/internal/updater"
 )
 
-// version is overridden at build time via -ldflags "-X main.version=v0.1.0".
-var version = "0.1.0"
+// version is overridden at build time via -ldflags "-X main.version=0.2.0".
+var version = "0.2.0"
 
 const (
 	wmApp         = 0x8000
@@ -72,6 +73,7 @@ const (
 	cmdToggleLogin    = 4006
 	cmdOpenConfigDir  = 4007
 	cmdRefreshNow     = 4008
+	cmdCheckUpdate    = 4009
 	cmdLangAuto       = 4010
 	cmdLangEN         = 4011
 	cmdLangZH         = 4012
@@ -175,33 +177,60 @@ type trayApp struct {
 	busy             atomic.Bool
 	watchStop        chan struct{}
 
-	mu         sync.Mutex
-	busyText   string
-	flashText  string
-	balloon    *balloonMsg
-	cachedAccs []store.Account
+	mu          sync.Mutex
+	busyText    string
+	flashText   string
+	balloon     *balloonMsg
+	cachedAccs  []store.Account
+	updateInfo  *updater.Info
+	postUpdated bool
 }
 
 var app *trayApp
 
 func main() {
-	// Support `--render-preview <dir>` to generate high-DPI Light/Dark EN/ZH showcase PNGs cleanly.
-	for i := 1; i < len(os.Args)-1; i++ {
-		if os.Args[i] == "--render-preview" {
+	postUpdate := false
+	for i := 1; i < len(os.Args); i++ {
+		if os.Args[i] == "--render-preview" && i+1 < len(os.Args) {
 			if err := renderAllPreviews(os.Args[i+1]); err != nil {
 				fmt.Fprintf(os.Stderr, "render-preview failed: %v\n", err)
 				os.Exit(1)
 			}
 			return
 		}
+		if os.Args[i] == "--post-update" {
+			postUpdate = true
+		}
+	}
+
+	if self, err := os.Executable(); err == nil {
+		updater.CleanupOld(filepath.Dir(self))
 	}
 
 	runtime.LockOSThread()
 	enablePerMonitorDPIAwareness()
 
 	mutexName, _ := syscall.UTF16PtrFromString(`Local\agysw-tray-singleton`)
-	hMutex, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
-	if hMutex == 0 || lastErr == syscall.Errno(errorAlreadyExists) {
+	var hMutex uintptr
+	attempts := 1
+	if postUpdate {
+		attempts = 40 // wait up to ~6s for outgoing pre-update tray instance to release mutex
+	}
+	for i := 0; i < attempts; i++ {
+		var lastErr error
+		hMutex, _, lastErr = procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(mutexName)))
+		if hMutex != 0 && lastErr != syscall.Errno(errorAlreadyExists) {
+			break
+		}
+		if hMutex != 0 {
+			syscall.CloseHandle(syscall.Handle(hMutex))
+			hMutex = 0
+		}
+		if i+1 < attempts {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	if hMutex == 0 {
 		return
 	}
 	defer syscall.CloseHandle(syscall.Handle(hMutex))
@@ -209,8 +238,9 @@ func main() {
 	enableWindowsDarkMenus()
 
 	app = &trayApp{
-		st:        store.NewDefault(),
-		watchStop: make(chan struct{}),
+		st:          store.NewDefault(),
+		watchStop:   make(chan struct{}),
+		postUpdated: postUpdate,
 	}
 	if err := app.run(); err != nil {
 		os.Exit(1)
@@ -326,7 +356,17 @@ func (a *trayApp) run() error {
 	a.addTrayIcon()
 	a.refreshTrayVisuals()
 
+	if a.postUpdated {
+		lang := a.currentLang()
+		a.notify(
+			i18n.Pick(lang, "Update Complete", "更新完成"),
+			i18n.Pick(lang, "agysw updated seamlessly to v"+version, "agysw 已无感更新至 v"+version),
+			false,
+		)
+	}
+
 	go a.watcherLoop()
+	go a.updateCheckLoop()
 
 	var msg winMsg
 	for {
@@ -403,6 +443,10 @@ func (a *trayApp) buildPanelModel() panelModel {
 	busyTxt := a.busyText
 	flashTxt := a.flashText
 	a.cachedAccs = cfg.Accounts
+	updVer := ""
+	if a.updateInfo != nil && a.updateInfo.Available {
+		updVer = a.updateInfo.LatestVersion
+	}
 	a.mu.Unlock()
 
 	var liveID, liveEmail string
@@ -440,6 +484,7 @@ func (a *trayApp) buildPanelModel() panelModel {
 		MaskEmails:       cfg.Settings.MaskEmails,
 		DesktopInstalled: deskInstalled,
 		DesktopRunning:   deskRunning,
+		UpdateVersion:    updVer,
 		BusyText:         busyTxt,
 		FlashText:        flashTxt,
 	}
@@ -584,6 +629,8 @@ func (a *trayApp) handlePanelClick(kind hitKind, index int) {
 		a.doCaptureLive()
 	case hitAddAccount:
 		a.asyncAddOfficial()
+	case hitUpdateBanner:
+		a.promptAndApplyUpdate(false)
 	}
 }
 
@@ -611,7 +658,14 @@ func (a *trayApp) showOptionsMenu() {
 
 	appendMenuItem(hMenu, mfString, cmdOpenConfigDir, i18n.Pick(lang, "Open config folder", "打开配置目录"))
 	appendMenuSeparator(hMenu)
-	appendMenuItem(hMenu, mfString|mfDisabled|mfGrayed, 0, "agysw "+version)
+	updLabel := i18n.Pick(lang, "Check for updates...", "检查更新...")
+	a.mu.Lock()
+	if a.updateInfo != nil && a.updateInfo.Available {
+		updLabel = i18n.Pick(lang, "Update to v"+a.updateInfo.LatestVersion+"...", "更新到 v"+a.updateInfo.LatestVersion+"...")
+	}
+	a.mu.Unlock()
+	appendMenuItem(hMenu, mfString, cmdCheckUpdate, updLabel)
+	appendMenuItem(hMenu, mfString|mfDisabled|mfGrayed, 0, "agysw v"+version)
 	appendMenuItem(hMenu, mfString, cmdQuit, i18n.Pick(lang, "Quit agysw", "退出 agysw"))
 
 	a.panel.suppressDismiss = true
@@ -777,6 +831,8 @@ func (a *trayApp) handleMenuCommand(id int) {
 	case id == cmdRefreshNow:
 		a.refreshTrayVisuals()
 		a.panel.redraw()
+	case id == cmdCheckUpdate:
+		a.promptAndApplyUpdate(true)
 	case id == cmdQuit:
 		procPostQuitMessage.Call(0)
 	}
@@ -958,6 +1014,136 @@ func (a *trayApp) removeAccount(acc store.Account) {
 	a.refreshTrayVisuals()
 	a.panel.redraw()
 	a.setFlash(i18n.Pick(lang, "Removed "+label, "已移除 "+label))
+}
+
+func (a *trayApp) updateCheckLoop() {
+	// Initial silent check after 6s, then every 24h (strictly aoxzh/agysw GitHub Releases only).
+	select {
+	case <-a.watchStop:
+		return
+	case <-time.After(6 * time.Second):
+	}
+	a.silentCheckUpdate()
+
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.watchStop:
+			return
+		case <-ticker.C:
+			a.silentCheckUpdate()
+		}
+	}
+}
+
+func (a *trayApp) silentCheckUpdate() {
+	info, err := updater.Check(version)
+	if err != nil || info == nil || !info.Available {
+		return
+	}
+	a.mu.Lock()
+	alreadyNotified := a.updateInfo != nil && a.updateInfo.LatestVersion == info.LatestVersion
+	a.updateInfo = info
+	a.mu.Unlock()
+	procPostMessageW.Call(a.hwnd, wmRefreshTray, 0, 0)
+	if !alreadyNotified {
+		lang := a.currentLang()
+		a.notify(
+			i18n.Pick(lang, "Update Available", "发现新版本"),
+			i18n.Pick(lang,
+				"agysw v"+info.LatestVersion+" is available. Open the tray panel to update.",
+				"agysw v"+info.LatestVersion+" 已发布，点击托盘图标即可选择无感更新。",
+			),
+			false,
+		)
+	}
+}
+
+func (a *trayApp) promptAndApplyUpdate(manualCheck bool) {
+	if !a.busy.CompareAndSwap(false, true) {
+		return
+	}
+	lang := a.currentLang()
+	a.mu.Lock()
+	cached := a.updateInfo
+	a.busyText = i18n.Pick(lang, "Checking GitHub Releases...", "正在检查 GitHub 新版本...")
+	a.mu.Unlock()
+	a.panel.redraw()
+
+	go func() {
+		releaseBusy := true
+		defer func() {
+			if releaseBusy {
+				a.busy.Store(false)
+				a.mu.Lock()
+				a.busyText = ""
+				a.mu.Unlock()
+				procPostMessageW.Call(a.hwnd, wmRefreshTray, 0, 0)
+			}
+		}()
+
+		info := cached
+		if manualCheck || info == nil {
+			var err error
+			info, err = updater.Check(version)
+			if err != nil {
+				a.notify(i18n.Pick(lang, "Update check failed", "检查更新失败"), err.Error(), true)
+				return
+			}
+			a.mu.Lock()
+			a.updateInfo = info
+			a.mu.Unlock()
+		}
+
+		if !info.Available {
+			a.setFlash(i18n.Pick(lang, "Up to date (v"+info.CurrentVersion+")", "已是最新版本 (v"+info.CurrentVersion+")"))
+			return
+		}
+
+		a.panel.suppressDismiss = true
+		confirmed := showConfirmBox(
+			i18n.Pick(lang, "Update agysw", "更新 agysw"),
+			i18n.Pick(lang,
+				fmt.Sprintf("A new version v%s is available (current: v%s).\n\nDownload from GitHub Releases, verify SHA-256, and update seamlessly now?\nYour saved accounts and logins will not be affected.", info.LatestVersion, info.CurrentVersion),
+				fmt.Sprintf("发现新版本 v%s（当前版本: v%s）。\n\n是否从 GitHub Releases 下载、校验 SHA-256 并立即无感更新重启？\n您已保存的账号和登录凭证不会受任何影响。", info.LatestVersion, info.CurrentVersion),
+			),
+		)
+		a.panel.suppressDismiss = false
+		if !confirmed {
+			return
+		}
+
+		a.mu.Lock()
+		a.busyText = i18n.Pick(lang, "Updating to v"+info.LatestVersion+"...", "正在无感更新至 v"+info.LatestVersion+"...")
+		a.mu.Unlock()
+		procPostMessageW.Call(a.hwnd, wmRefreshTray, 0, 0)
+
+		self, err := os.Executable()
+		if err != nil {
+			a.notify(i18n.Pick(lang, "Update failed", "更新失败"), err.Error(), true)
+			return
+		}
+		if resolved, rErr := filepath.EvalSymlinks(self); rErr == nil {
+			self = resolved
+		}
+		targetDir := filepath.Dir(self)
+		if _, err := updater.ApplyToDir(info, targetDir); err != nil {
+			a.notify(i18n.Pick(lang, "Update failed", "更新失败"), err.Error(), true)
+			return
+		}
+
+		// Launch new binary detached with --post-update and exit current instance seamlessly.
+		newTray := filepath.Join(targetDir, filepath.Base(self))
+		cmd := exec.Command(newTray, "--post-update")
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000200 | 0x00000008}
+		if err := cmd.Start(); err != nil {
+			a.notify(i18n.Pick(lang, "Restart failed", "重启失败"), err.Error(), true)
+			return
+		}
+		releaseBusy = false
+		procPostMessageW.Call(a.hwnd, wmDestroy, 0, 0)
+	}()
 }
 
 func appendMenuItem(hMenu, flags, id uintptr, text string) {

@@ -1,24 +1,27 @@
 # agysw
 
-> 100% offline, zero-dependency account switcher for Google Antigravity (`agy` CLI & Antigravity Desktop App) on Windows, macOS, and Linux — with a native Windows 11 Fluent Design system tray flyout (`agysw-tray.exe`).
+> Cross-platform account switcher for Google Antigravity (`agy` CLI & Antigravity Desktop App) on Windows, macOS, and Linux — with native tray / menu bar UIs on all three operating systems, an offline credential engine, zero Google API calls, and user-confirmed SHA-256 verified GitHub updates.
 
 ## Canonical Facts
 
 - Repository: https://github.com/aoxzh/agysw
 - License: MIT
-- Language: Go (standard library only, 0 external Go modules, 0 CGO)
-- Network activity: **None**. Imports 0 `net`, `net/http`, or `crypto/tls` packages (enforced on every CI run).
-- Policy boundary: Does NOT extract Google OAuth `client_id`/`client_secret` from `agy`, does NOT poll undocumented quota endpoints (`daily-cloudcode-pa.googleapis.com`), and does NOT act as an API reverse proxy. All sign-ins and model requests run inside unmodified official Antigravity clients.
-- Platforms:
-  - `agysw` CLI: Windows (`amd64`, `arm64`), macOS (`arm64`, `amd64`), Linux (`amd64`, `arm64`).
-  - `agysw-tray.exe` GUI: Windows 10/11 native Win32 Fluent Design system tray flyout (~3 MB, no Electron/WebView2, automatic Light/Dark mode, bilingual EN/zh-CN).
+- Core language: Go (standard library only, 0 external Go modules)
+- Native GUIs:
+  - Windows 10/11: Win32 Fluent Design system tray flyout (`agysw-tray.exe`, ~3.5 MB, no Electron/WebView2)
+  - macOS 13+: Universal SwiftUI/AppKit menu bar app (`Agysw.app`, `.dmg` & `.zip`)
+  - Linux: GTK3 + Ayatana AppIndicator3 system tray & switcher (`agysw-tray`, `.deb` & `.tar.gz`)
+- Network & Policy Boundaries:
+  - Credential engine (`internal/store`, `internal/keyring`, `internal/token`, `internal/desktop`, `internal/wincred`) imports **0** `net`, `net/http`, or `crypto/tls` packages (CI-enforced).
+  - Makes **0** Google API calls: never extracts OAuth `client_id`/`client_secret`, never polls quota APIs, never acts as an API reverse proxy.
+  - Optional updater (`internal/updater`) checks only `https://api.github.com/repos/aoxzh/agysw/releases/latest`, asks user confirmation, verifies `SHA256SUMS.txt`, and performs an atomic seamless update without touching credentials.
 
 ## How It Works
 
-1. Antigravity 2.x CLI (`agy`) and Antigravity Desktop App share one OS keyring credential slot (`gemini` / `antigravity`).
-2. `agysw capture` snapshots the currently signed-in credential into the OS-native encrypted vault (Windows Credential Manager + DPAPI fallback, macOS Keychain via `/usr/bin/security` stdin, or Linux Secret Service `secret-tool` / `0600` fallback).
-3. `agysw add` safely backs up the current slot, clears it temporarily, launches the official `agy` binary for Google sign-in, captures the new account, and automatically rolls back if cancelled.
-4. `agysw use <account>` (or clicking a card in `agysw-tray.exe`) saves any refreshed tokens of the outgoing account, atomically swaps the shared OS credential slot, updates CLI `settings.json` (`consumer` vs. `gcp`), syncs Desktop `app_storage.json` and clears stale `credential-user-scope`, and optionally closes and relaunches Antigravity Desktop cleanly.
+1. Antigravity 2.x CLI (`agy`) and Desktop App share a single OS keyring slot (`gemini` / `antigravity`).
+2. `agysw capture` snapshots the currently signed-in credential into the OS-native vault (Windows Credential Manager + DPAPI, macOS Keychain via `/usr/bin/security`, or Linux Secret Service / `0600` file).
+3. `agysw add` backs up the current slot, clears it temporarily, launches the official `agy` binary for Google sign-in, captures the new account, and rolls back automatically if cancelled.
+4. `agysw use <account>` (or clicking a card in the tray / menu bar UI) preserves refreshed tokens of the outgoing account, atomically swaps the shared OS credential slot, updates CLI `settings.json` (`consumer` vs. `gcp`), syncs Desktop `app_storage.json` and clears stale `credential-user-scope`, and optionally closes and relaunches Antigravity Desktop cleanly.
 
 ## Documentation
 

@@ -42,5 +42,23 @@ if ($entries -notcontains $installDir) {
     Write-Host "Added $installDir to User PATH. Reopen your terminal to run 'agysw'."
 }
 
+try {
+    $startMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+    if (Test-Path $startMenuDir) {
+        $lnkPath = Join-Path $startMenuDir 'agysw.lnk'
+        $trayExe = Join-Path $installDir 'agysw-tray.exe'
+        $wsh = New-Object -ComObject WScript.Shell
+        $sc = $wsh.CreateShortcut($lnkPath)
+        $sc.TargetPath = $trayExe
+        $sc.WorkingDirectory = $installDir
+        $sc.IconLocation = "$trayExe,0"
+        $sc.Description = 'agysw - Google Antigravity Account Switcher'
+        $sc.Save()
+        Write-Host "Created Start Menu shortcut: $lnkPath"
+    }
+} catch {
+    Write-Warning "Could not create Start Menu shortcut: $_"
+}
+
 Write-Host "Installed agysw $tag to $installDir!"
-Write-Host "Run 'agysw --help' or 'agysw tray' to get started."
+Write-Host "Launch 'agysw' from the Start Menu, or run 'agysw --help' / 'agysw tray'."

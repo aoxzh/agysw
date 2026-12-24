@@ -53,4 +53,22 @@ if ($Install) {
     } else {
         Write-Host "Updated binaries in $installDir."
     }
+
+    try {
+        $startMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+        if (Test-Path $startMenuDir) {
+            $lnkPath = Join-Path $startMenuDir 'agysw.lnk'
+            $trayExe = Join-Path $installDir 'agysw-tray.exe'
+            $wsh = New-Object -ComObject WScript.Shell
+            $sc = $wsh.CreateShortcut($lnkPath)
+            $sc.TargetPath = $trayExe
+            $sc.WorkingDirectory = $installDir
+            $sc.IconLocation = "$trayExe,0"
+            $sc.Description = 'agysw - Google Antigravity Account Switcher'
+            $sc.Save()
+            Write-Host "Updated Start Menu shortcut: $lnkPath"
+        }
+    } catch {
+        Write-Warning "Could not create Start Menu shortcut: $_"
+    }
 }

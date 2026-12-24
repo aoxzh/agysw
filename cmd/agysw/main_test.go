@@ -16,25 +16,35 @@ import (
 )
 
 type cliMockBackend struct {
-	live  []byte
+	live  map[keyring.LiveSlot][]byte
 	vault map[string][]byte
 }
 
-func (m *cliMockBackend) DisplayName() string     { return "mock" }
+func (m *cliMockBackend) DisplayName() string { return "mock" }
+func (m *cliMockBackend) SlotDisplayName(slot keyring.LiveSlot) string {
+	return "mock (" + string(slot) + ")"
+}
 func (m *cliMockBackend) BackupExtension() string { return ".bak" }
-func (m *cliMockBackend) ReadLive() ([]byte, time.Time, error) {
-	if len(m.live) == 0 {
+func (m *cliMockBackend) ReadLiveSlot(slot keyring.LiveSlot) ([]byte, time.Time, error) {
+	b := m.live[slot]
+	if len(b) == 0 {
 		return nil, time.Time{}, keyring.ErrNotFound
 	}
-	return append([]byte(nil), m.live...), time.Now().UTC(), nil
+	return append([]byte(nil), b...), time.Now().UTC(), nil
+}
+func (m *cliMockBackend) WriteLiveSlot(slot keyring.LiveSlot, blob []byte) error {
+	if m.live == nil {
+		m.live = make(map[keyring.LiveSlot][]byte)
+	}
+	m.live[slot] = append([]byte(nil), blob...)
+	return nil
+}
+func (m *cliMockBackend) DeleteLiveSlot(slot keyring.LiveSlot) error {
+	delete(m.live, slot)
+	return nil
 }
 func (m *cliMockBackend) WriteLive(blob []byte) error {
-	m.live = append([]byte(nil), blob...)
-	return nil
-}
-func (m *cliMockBackend) DeleteLive() error {
-	m.live = nil
-	return nil
+	return m.WriteLiveSlot(keyring.SlotLegacy, blob)
 }
 func (m *cliMockBackend) ReadVault(id string) ([]byte, error) {
 	b, ok := m.vault[id]

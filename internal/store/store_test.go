@@ -14,42 +14,69 @@ import (
 )
 
 type memBackend struct {
-	live        []byte
-	liveWritten time.Time
+	live        map[keyring.LiveSlot][]byte
+	liveWritten map[keyring.LiveSlot]time.Time
 	vault       map[string][]byte
 	failWrite   bool
 	failBackup  bool
 }
 
 func newMemBackend() *memBackend {
-	return &memBackend{vault: make(map[string][]byte)}
+	return &memBackend{
+		live:        make(map[keyring.LiveSlot][]byte),
+		liveWritten: make(map[keyring.LiveSlot]time.Time),
+		vault:       make(map[string][]byte),
+	}
 }
 
-func (m *memBackend) DisplayName() string     { return "memory-mock" }
+func (m *memBackend) DisplayName() string { return "memory-mock" }
+func (m *memBackend) SlotDisplayName(slot keyring.LiveSlot) string {
+	return "memory-mock (" + string(slot) + ")"
+}
 func (m *memBackend) BackupExtension() string { return ".bak" }
 
-func (m *memBackend) ReadLive() ([]byte, time.Time, error) {
-	if len(m.live) == 0 {
+func (m *memBackend) ReadLiveSlot(slot keyring.LiveSlot) ([]byte, time.Time, error) {
+	b := m.live[slot]
+	if len(b) == 0 {
 		return nil, time.Time{}, keyring.ErrNotFound
 	}
-	return append([]byte(nil), m.live...), m.liveWritten, nil
+	return append([]byte(nil), b...), m.liveWritten[slot], nil
 }
 
-func (m *memBackend) WriteLive(blob []byte) error {
+func (m *memBackend) WriteLiveSlot(slot keyring.LiveSlot, blob []byte) error {
 	if m.failWrite {
 		return errors.New("simulated write failure")
 	}
-	m.live = append([]byte(nil), blob...)
-	m.liveWritten = m.liveWritten.Add(time.Second)
-	if m.liveWritten.IsZero() {
-		m.liveWritten = time.Now().UTC()
+	m.live[slot] = append([]byte(nil), blob...)
+	t := m.liveWritten[slot].Add(time.Second)
+	if t.IsZero() {
+		t = time.Now().UTC()
 	}
+	m.liveWritten[slot] = t
 	return nil
 }
 
-func (m *memBackend) DeleteLive() error {
-	m.live = nil
+func (m *memBackend) DeleteLiveSlot(slot keyring.LiveSlot) error {
+	delete(m.live, slot)
+	delete(m.liveWritten, slot)
 	return nil
+}
+
+// Helper methods for concise legacy-slot test setup.
+func (m *memBackend) ReadLive() ([]byte, time.Time, error) {
+	if b, lw, err := m.ReadLiveSlot(keyring.SlotUnified); err == nil {
+		return b, lw, nil
+	}
+	return m.ReadLiveSlot(keyring.SlotLegacy)
+}
+
+func (m *memBackend) WriteLive(blob []byte) error {
+	return m.WriteLiveSlot(keyring.SlotLegacy, blob)
+}
+
+func (m *memBackend) DeleteLive() error {
+	_ = m.DeleteLiveSlot(keyring.SlotUnified)
+	return m.DeleteLiveSlot(keyring.SlotLegacy)
 }
 
 func (m *memBackend) ReadVault(accountID string) ([]byte, error) {
@@ -110,6 +137,10 @@ func newTestStore(t *testing.T) (*Store, *memBackend, *bool, *bool) {
 	be := newMemBackend()
 	st := &Store{
 		HomeDir: filepath.Join(tmp, "agysw"),
+		UnifiedSessionFlagFiles: []string{
+			filepath.Join(tmp, ".gemini", "antigravity-unified-session"),
+			filepath.Join(cliDir, "antigravity-unified-session"),
+		},
 		Backend: be,
 		Desktop: &desktop.Manager{
 			DesktopConfigDir: deskDir,
@@ -454,5 +485,167 @@ func TestSwitchReportsPartialCLISettingsSyncFailure(t *testing.T) {
 	}
 	if res.CLISettingsErr == nil || !res.HasPartialFailure() {
 		t.Fatalf("expected CLISettingsErr and HasPartialFailure=true, got %+v", res)
+	}
+}
+
+func makeUnifiedCred(email, access, refresh string) []byte {
+	raw, _ := json.Marshal(map[string]any{
+		"token": map[string]string{
+			"access_token":  access,
+			"token_type":    "Bearer",
+			"refresh_token": refresh,
+		},
+		"auth_method":    "consumer",
+		"unified":        true,
+		"id_token_email": email,
+	})
+	return raw
+}
+
+func TestUnifiedSlotPrecedenceAndBidirectionalSwitch(t *testing.T) {
+	st, be, _, _ := newTestStore(t)
+
+	// Legacy accounts A and B already saved.
+	credA := makeCred("alice@gmail.com", "", "at-a1", "rt-a")
+	credB := makeCred("bob@gmail.com", "", "at-b1", "rt-b")
+	_ = be.WriteLiveSlot(keyring.SlotLegacy, credA)
+	acctA, _, err := st.CaptureLive("work")
+	if err != nil || acctA.Unified {
+		t.Fatalf("CaptureLive A failed: acct=%+v err=%v", acctA, err)
+	}
+	_ = be.WriteLiveSlot(keyring.SlotLegacy, credB)
+	if _, _, err := st.CaptureLive("personal"); err != nil {
+		t.Fatalf("CaptureLive B failed: %v", err)
+	}
+
+	// Simulate Antigravity 2.40+ writing a 3rd account C to the unified slot while legacy still holds A.
+	_ = be.WriteLiveSlot(keyring.SlotLegacy, credA)
+	credC := makeUnifiedCred("carol@gmail.com", "at-c1", "rt-c")
+	_ = be.WriteLiveSlot(keyring.SlotUnified, credC)
+
+	live, err := st.ReadLiveState()
+	if err != nil {
+		t.Fatalf("ReadLiveState failed: %v", err)
+	}
+	if live.Slot != keyring.SlotUnified || live.Identity.Email != "carol@gmail.com" || !live.Identity.Unified {
+		t.Fatalf("expected unified slot precedence for carol, got slot=%q id=%+v", live.Slot, live.Identity)
+	}
+
+	// Capture C -> saved with Unified=true and pinned so keep_pinned won't revert it on token refresh.
+	acctC, created, err := st.CaptureLive("third")
+	if err != nil || !created || !acctC.Unified {
+		t.Fatalf("CaptureLive C failed: acct=%+v created=%v err=%v", acctC, created, err)
+	}
+	if cfgNow, _ := st.LoadConfig(); cfgNow.PinnedID != acctC.ID {
+		t.Fatalf("expected CaptureLive to pin newly captured active account C (%s), got %q", acctC.ID, cfgNow.PinnedID)
+	}
+
+	// Switch from unified C -> legacy A:
+	// Must write A to SlotLegacy, clear SlotUnified, and remove unified session marker file!
+	flagFile := st.UnifiedSessionFlagFiles[0]
+	_ = os.MkdirAll(filepath.Dir(flagFile), 0o700)
+	_ = os.WriteFile(flagFile, nil, 0o600)
+
+	if _, err := st.Switch("work", SwitchOptions{StopTimeout: time.Second}); err != nil {
+		t.Fatalf("Switch unified->legacy failed: %v", err)
+	}
+	if _, _, err := be.ReadLiveSlot(keyring.SlotUnified); !errors.Is(err, keyring.ErrNotFound) {
+		t.Fatalf("expected SlotUnified to be cleared after switching to legacy account, got err=%v", err)
+	}
+	if _, statErr := os.Stat(flagFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected unified session marker file to be removed when switching to legacy account")
+	}
+	gotLegacy, _, err := be.ReadLiveSlot(keyring.SlotLegacy)
+	if err != nil || string(gotLegacy) != string(credA) {
+		t.Fatalf("expected SlotLegacy to contain A, err=%v", err)
+	}
+
+	// Switch back from legacy A -> unified C:
+	// Must write C to SlotUnified, create unified session marker file, and clear SlotLegacy!
+	if _, err := st.Switch("third", SwitchOptions{StopTimeout: time.Second}); err != nil {
+		t.Fatalf("Switch legacy->unified failed: %v", err)
+	}
+	if _, _, err := be.ReadLiveSlot(keyring.SlotLegacy); !errors.Is(err, keyring.ErrNotFound) {
+		t.Fatalf("expected SlotLegacy to be cleared after switching to unified account, got err=%v", err)
+	}
+	if _, statErr := os.Stat(flagFile); statErr != nil {
+		t.Fatalf("expected unified session marker file to exist after switching to unified account: %v", statErr)
+	}
+	gotUnified, _, err := be.ReadLiveSlot(keyring.SlotUnified)
+	if err != nil || string(gotUnified) != string(credC) {
+		t.Fatalf("expected SlotUnified to contain C, err=%v", err)
+	}
+}
+
+func TestWatchTickImportsUnifiedLoginAndMigratesSubToEmailID(t *testing.T) {
+	st, be, _, _ := newTestStore(t)
+
+	// Start with legacy account A (with sub in id_token) captured and WatchState initialized.
+	credALegacy := makeCred("alice@gmail.com", "sub-alice-old", "at-a1", "rt-a")
+	_ = be.WriteLiveSlot(keyring.SlotLegacy, credALegacy)
+	acctAOld, _, err := st.CaptureLive("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var ws WatchState
+	if ev, err := st.WatchTick(&ws); err != nil || ev != nil {
+		t.Fatalf("initial WatchTick failed: ev=%+v err=%v", ev, err)
+	}
+
+	// Official client migrates A in-place to unified slot (id_token_email only, no id_token).
+	credAUnified := makeUnifiedCred("alice@gmail.com", "at-a2", "rt-a2")
+	_ = be.WriteLiveSlot(keyring.SlotUnified, credAUnified)
+	ev, err := st.WatchTick(&ws)
+	if err != nil || ev == nil || ev.Kind != "refreshed" {
+		t.Fatalf("expected WatchTick to migrate and refresh A without duplicating, got ev=%+v err=%v", ev, err)
+	}
+	cfg, _ := st.LoadConfig()
+	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Alias != "work" || !cfg.Accounts[0].Unified {
+		t.Fatalf("expected single migrated unified account keeping alias 'work', got %+v", cfg.Accounts)
+	}
+	if cfg.Accounts[0].ID == acctAOld.ID {
+		t.Fatalf("expected AccountID to migrate from sub-derived to email-derived ID")
+	}
+	if cfg.PinnedID != cfg.Accounts[0].ID {
+		t.Fatalf("expected PinnedID to follow migrated ID")
+	}
+
+	// Brand-new unified account C signs in -> WatchTick auto-imports it!
+	credC := makeUnifiedCred("carol@gmail.com", "at-c1", "rt-c1")
+	_ = be.WriteLiveSlot(keyring.SlotUnified, credC)
+	ev2, err := st.WatchTick(&ws)
+	if err != nil || ev2 == nil || ev2.Kind != "imported" || ev2.Account.Email != "carol@gmail.com" || !ev2.Account.Unified {
+		t.Fatalf("expected WatchTick to auto-import unified account C, got ev=%+v err=%v", ev2, err)
+	}
+}
+
+func TestAddViaOfficialLoginClearsAndRestoresBothSlotsOnCancel(t *testing.T) {
+	st, be, _, _ := newTestStore(t)
+
+	credLegacy := makeCred("alice@gmail.com", "", "at-a", "rt-a")
+	credUnified := makeUnifiedCred("carol@gmail.com", "at-c", "rt-c")
+	_ = be.WriteLiveSlot(keyring.SlotLegacy, credLegacy)
+	_ = be.WriteLiveSlot(keyring.SlotUnified, credUnified)
+
+	_, err := st.AddViaOfficialLogin("newbie", func() error {
+		// Both slots MUST be empty during official agy login so agy prompts fresh sign-in.
+		if _, _, e := be.ReadLiveSlot(keyring.SlotUnified); !errors.Is(e, keyring.ErrNotFound) {
+			t.Errorf("SlotUnified not cleared before login: %v", e)
+		}
+		if _, _, e := be.ReadLiveSlot(keyring.SlotLegacy); !errors.Is(e, keyring.ErrNotFound) {
+			t.Errorf("SlotLegacy not cleared before login: %v", e)
+		}
+		return nil // simulate cancel
+	})
+	if !errors.Is(err, ErrLoginAborted) {
+		t.Fatalf("expected ErrLoginAborted, got %v", err)
+	}
+	// Both previous slots must be faithfully restored on cancel!
+	if gotU, _, err := be.ReadLiveSlot(keyring.SlotUnified); err != nil || string(gotU) != string(credUnified) {
+		t.Fatalf("SlotUnified not restored after cancel: err=%v", err)
+	}
+	if gotL, _, err := be.ReadLiveSlot(keyring.SlotLegacy); err != nil || string(gotL) != string(credLegacy) {
+		t.Fatalf("SlotLegacy not restored after cancel: err=%v", err)
 	}
 }

@@ -17,8 +17,8 @@ import (
 	"agysw/internal/updater"
 )
 
-// version is overridden at build time via -ldflags "-X main.version=0.2.2".
-var version = "0.2.2"
+// version is overridden at build time via -ldflags "-X main.version=0.2.3".
+var version = "0.2.3"
 
 func usageText(lang i18n.Lang) string {
 	if lang == i18n.LangZH {
@@ -483,9 +483,9 @@ func cmdStatus(st *store.Store, lang i18n.Lang, args []string) error {
 		if mask {
 			disp = token.MaskEmail(disp)
 		}
-		src := st.Backend.DisplayName()
+		src := st.Backend.SlotDisplayName(live.Slot)
 		if live.FromFile {
-			src = i18n.Pick(lang, "Local fallback token file", "本地回退凭据文件")
+			src = fmt.Sprintf("%s (%s)", i18n.Pick(lang, "Local fallback token file", "本地回退凭据文件"), live.Slot)
 		}
 		fmt.Printf(i18n.Pick(lang, "Active account: %s [%s] (%s)\n", "当前生效账号: %s [%s] (%s)\n"), disp, live.Identity.AuthMethod, src)
 	} else {

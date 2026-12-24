@@ -28,9 +28,16 @@ func NewDefaultBackend(vaultDir string) Backend {
 
 func (b *LinuxBackend) DisplayName() string {
 	if secretToolAvailable() {
-		return "Linux Secret Service (gemini / antigravity)"
+		return "Linux Secret Service (gemini / antigravity-unified, antigravity)"
 	}
 	return "Local 0600 token file (headless Linux)"
+}
+
+func (b *LinuxBackend) SlotDisplayName(slot LiveSlot) string {
+	if secretToolAvailable() {
+		return fmt.Sprintf("Linux Secret Service (%s / %s)", LiveService, AccountForSlot(slot))
+	}
+	return fmt.Sprintf("Local 0600 token file (%s, headless Linux)", slot)
 }
 
 func (b *LinuxBackend) BackupExtension() string {
@@ -41,30 +48,31 @@ func (b *LinuxBackend) vaultFile(accountID string) string {
 	return filepath.Join(b.VaultDir, accountID+".json")
 }
 
-func (b *LinuxBackend) ReadLive() ([]byte, time.Time, error) {
+func (b *LinuxBackend) ReadLiveSlot(slot LiveSlot) ([]byte, time.Time, error) {
 	if !secretToolAvailable() {
 		return nil, time.Time{}, ErrNotFound
 	}
-	blob, err := linuxSecretLookup(LiveService, LiveAccount)
+	blob, err := linuxSecretLookup(LiveService, AccountForSlot(slot))
 	if err != nil {
 		return nil, time.Time{}, err
 	}
 	return blob, time.Time{}, nil
 }
 
-func (b *LinuxBackend) WriteLive(blob []byte) error {
+func (b *LinuxBackend) WriteLiveSlot(slot LiveSlot, blob []byte) error {
 	if !secretToolAvailable() {
 		return ErrNotFound
 	}
-	label := fmt.Sprintf("Password for '%s' on '%s'", LiveAccount, LiveService)
-	return linuxSecretStore(label, LiveService, LiveAccount, blob)
+	acct := AccountForSlot(slot)
+	label := fmt.Sprintf("Password for '%s' on '%s'", acct, LiveService)
+	return linuxSecretStore(label, LiveService, acct, blob)
 }
 
-func (b *LinuxBackend) DeleteLive() error {
+func (b *LinuxBackend) DeleteLiveSlot(slot LiveSlot) error {
 	if !secretToolAvailable() {
 		return nil
 	}
-	return linuxSecretClear(LiveService, LiveAccount)
+	return linuxSecretClear(LiveService, AccountForSlot(slot))
 }
 
 func (b *LinuxBackend) ReadVault(accountID string) ([]byte, error) {

@@ -21,6 +21,7 @@ type guiStateSnapshot struct {
 	ConfigDir        string          `json:"config_dir"`
 	LiveID           string          `json:"live_id"`
 	LiveEmail        string          `json:"live_email"`
+	LiveSlot         string          `json:"live_slot,omitempty"`
 	LiveUnknown      bool            `json:"live_unknown"`
 	PinnedID         string          `json:"pinned_id"`
 	Settings         store.Settings  `json:"settings"`
@@ -35,11 +36,12 @@ func cmdStateJSON(st *store.Store) error {
 		return err
 	}
 	live, liveErr := st.ReadLiveState()
-	var liveID, liveEmail string
+	var liveID, liveEmail, liveSlot string
 	liveUnknown := false
 	if liveErr == nil && live != nil {
 		liveID = live.Identity.AccountID
 		liveEmail = live.Identity.Email
+		liveSlot = string(live.Slot)
 		known := false
 		for _, a := range cfg.Accounts {
 			if a.ID == liveID {
@@ -64,6 +66,7 @@ func cmdStateJSON(st *store.Store) error {
 		ConfigDir:        st.HomeDir,
 		LiveID:           liveID,
 		LiveEmail:        liveEmail,
+		LiveSlot:         liveSlot,
 		LiveUnknown:      liveUnknown,
 		PinnedID:         cfg.PinnedID,
 		Settings:         cfg.Settings,

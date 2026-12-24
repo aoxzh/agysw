@@ -28,10 +28,12 @@ type OAuthToken struct {
 	Expiry       string `json:"expiry,omitempty"`
 }
 
-// Document represents the credential JSON stored in Windows Credential Manager (gemini:antigravity).
+// Document represents the credential JSON stored in the OS keyring
+// (gemini:antigravity-unified on Antigravity 2.40+ or legacy gemini:antigravity).
 type Document struct {
 	Token        OAuthToken `json:"token"`
 	AuthMethod   string     `json:"auth_method,omitempty"`
+	Unified      bool       `json:"unified,omitempty"`
 	IDToken      string     `json:"id_token,omitempty"`
 	IDTokenEmail string     `json:"id_token_email,omitempty"`
 	ProjectID    string     `json:"project_id,omitempty"`
@@ -52,6 +54,7 @@ type Identity struct {
 	Email       string
 	Subject     string
 	AuthMethod  string
+	Unified     bool
 	ProjectID   string
 	Region      string
 	Fingerprint string
@@ -126,6 +129,7 @@ func Parse(raw []byte) (*Document, *Identity, error) {
 		Email:       email,
 		Subject:     subject,
 		AuthMethod:  authMethod,
+		Unified:     doc.Unified,
 		ProjectID:   projectID,
 		Region:      region,
 		Fingerprint: fp,

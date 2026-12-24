@@ -50,6 +50,29 @@ func TestNormalizeGoKeyringEnvelopes(t *testing.T) {
 	}
 }
 
+func TestParseUnifiedCredential(t *testing.T) {
+	legacyJSON := `{"token":{"access_token":"at-1","token_type":"Bearer","refresh_token":"rt-1","expiry":"2026-12-24T10:00:00Z"},"auth_method":"consumer","id_token_email":"carol@gmail.com"}`
+	unifiedJSON := `{"token":{"access_token":"at-2","token_type":"Bearer","refresh_token":"rt-2","expiry":"2026-12-24T11:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"carol@gmail.com"}`
+
+	_, idLegacy, err := Parse([]byte(legacyJSON))
+	if err != nil {
+		t.Fatalf("Parse legacy failed: %v", err)
+	}
+	_, idUnified, err := Parse([]byte(unifiedJSON))
+	if err != nil {
+		t.Fatalf("Parse unified failed: %v", err)
+	}
+	if idLegacy.Unified {
+		t.Fatalf("expected legacy Unified=false")
+	}
+	if !idUnified.Unified {
+		t.Fatalf("expected unified Unified=true")
+	}
+	if idUnified.Email != "carol@gmail.com" || idUnified.AccountID != idLegacy.AccountID {
+		t.Fatalf("expected stable AccountID across legacy/unified for same email: legacy=%+v unified=%+v", idLegacy, idUnified)
+	}
+}
+
 func TestMaskEmail(t *testing.T) {
 	cases := map[string]string{
 		"a@gmail.com":        "a*****@gmail.com",

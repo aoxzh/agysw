@@ -85,7 +85,7 @@ func maskEmail(_ email: String) -> String {
 }
 
 func bundledVersionString() -> String {
-    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.2"
+    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.3"
 }
 
 // MARK: - CLI Bridge

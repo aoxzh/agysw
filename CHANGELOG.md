@@ -2,6 +2,18 @@
 
 All notable changes to `agysw` are documented in this file.
 
+## [v0.2.3] - 2026-12-24
+
+### Added & Fixed
+- **Antigravity 2.40+ / `agy` 1.5+ Unified Credential Slot Support (Windows / macOS / Linux)**:
+  - Added full support for Antigravity's new unified OS keyring slot (`gemini:antigravity-unified` on Windows, `gemini` / `antigravity-unified` on macOS Keychain & Linux Secret Service), unified fallback token files (`antigravity-oauth-token-unified`, `jetski-standalone-oauth-token-unified`), and unified session marker files (`~/.gemini/antigravity-unified-session`).
+  - `ReadLiveState` and background `WatchTick` now match Antigravity's precedence (preferring the unified slot whenever present and falling back cleanly to legacy `gemini:antigravity`), so newly signed-in unified accounts are immediately detected, captured, and auto-imported.
+  - Switching seamlessly bridges mixed legacy & unified saved accounts: switching to a unified account writes the unified slot, ensures the session marker file exists, and clears the legacy slot; switching to a legacy account writes the legacy slot and clears the unified slot + session marker so Antigravity Desktop and `agy` CLI reliably activate the chosen account with zero split-brain.
+  - `agysw add` clears both unified and legacy live slots before invoking official `agy` sign-in, backs up both slots beforehand, and faithfully restores both on cancellation or failure.
+  - Smoothly migrates existing saved accounts (preserving aliases and pinned status without duplicating cards) when official Antigravity upgrades an account from legacy to unified format.
+  - `agysw status` now reports the exact active keyring slot (`gemini:antigravity-unified` vs `gemini:antigravity`) and `agysw state --json` exposes `live_slot`.
+  - `agysw capture` now updates `pinned_id` to the captured active account so `keep_pinned` protects it across background token refreshes instead of reverting to a previously pinned account.
+
 ## [v0.2.2] - 2026-12-12
 
 ### Fixed

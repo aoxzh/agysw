@@ -185,7 +185,7 @@ static bool json_get_bool(const char *json, const char *key, bool fallback) {
 
 static void parse_state_json(const char *json) {
     memset(&g_state, 0, sizeof(g_state));
-    snprintf(g_state.version, sizeof(g_state.version), "0.2.2");
+    snprintf(g_state.version, sizeof(g_state.version), "0.2.3");
     snprintf(g_state.lang, sizeof(g_state.lang), "en");
     g_state.keep_pinned = true;
     g_state.relaunch_desktop = true;

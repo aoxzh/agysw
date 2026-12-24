@@ -33,6 +33,7 @@ type Account struct {
 	Email      string `json:"email"`
 	Alias      string `json:"alias,omitempty"`
 	AuthMethod string `json:"auth_method,omitempty"`
+	Unified    bool   `json:"unified,omitempty"`
 	ProjectID  string `json:"project_id,omitempty"`
 	Region     string `json:"region,omitempty"`
 	AddedAt    string `json:"added_at,omitempty"`
@@ -90,13 +91,16 @@ func defaultConfig() Config {
 
 // Store manages saved accounts, live credentials, backups, and Desktop/CLI sync across OSes.
 type Store struct {
-	opMu             sync.Mutex
-	mu               sync.Mutex
-	HomeDir          string
-	CLITokenFile     string // ~/.gemini/antigravity-cli/antigravity-oauth-token
-	DesktopTokenFile string // ~/.gemini/jetski-standalone-oauth-token
-	Backend          keyring.Backend
-	Desktop          *desktop.Manager
+	opMu                    sync.Mutex
+	mu                      sync.Mutex
+	HomeDir                 string
+	CLITokenFile            string   // ~/.gemini/antigravity-cli/antigravity-oauth-token
+	DesktopTokenFile        string   // ~/.gemini/jetski-standalone-oauth-token
+	CLIUnifiedTokenFile     string   // ~/.gemini/antigravity-cli/antigravity-oauth-token-unified
+	DesktopUnifiedTokenFile string   // ~/.gemini/jetski-standalone-oauth-token-unified
+	UnifiedSessionFlagFiles []string // ~/.gemini/antigravity-unified-session, ~/.gemini/antigravity-cli/antigravity-unified-session
+	Backend                 keyring.Backend
+	Desktop                 *desktop.Manager
 }
 
 // DefaultHomeDir resolves the standard per-user config directory for agysw
@@ -118,11 +122,17 @@ func NewDefault() *Store {
 	homeDir := DefaultHomeDir()
 	userHome, _ := os.UserHomeDir()
 	return &Store{
-		HomeDir:          homeDir,
-		CLITokenFile:     filepath.Join(userHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-		DesktopTokenFile: filepath.Join(userHome, ".gemini", "jetski-standalone-oauth-token"),
-		Backend:          keyring.NewDefaultBackend(filepath.Join(homeDir, "vault")),
-		Desktop:          desktop.NewDefaultManager(),
+		HomeDir:                 homeDir,
+		CLITokenFile:            filepath.Join(userHome, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+		DesktopTokenFile:        filepath.Join(userHome, ".gemini", "jetski-standalone-oauth-token"),
+		CLIUnifiedTokenFile:     filepath.Join(userHome, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+		DesktopUnifiedTokenFile: filepath.Join(userHome, ".gemini", "jetski-standalone-oauth-token-unified"),
+		UnifiedSessionFlagFiles: []string{
+			filepath.Join(userHome, ".gemini", "antigravity-unified-session"),
+			filepath.Join(userHome, ".gemini", "antigravity-cli", "antigravity-unified-session"),
+		},
+		Backend: keyring.NewDefaultBackend(filepath.Join(homeDir, "vault")),
+		Desktop: desktop.NewDefaultManager(),
 	}
 }
 
@@ -236,6 +246,7 @@ type LiveState struct {
 	Identity    *token.Identity
 	LastWritten time.Time
 	FromFile    bool
+	Slot        keyring.LiveSlot
 }
 
 // ReadLiveState reads and parses the live Antigravity credential offline.
@@ -245,20 +256,44 @@ func (s *Store) ReadLiveState() (*LiveState, error) {
 	return s.readLiveLocked()
 }
 
-func (s *Store) readLiveLocked() (*LiveState, error) {
-	blob, lw, err := s.Backend.ReadLive()
+func (s *Store) fallbackFilesForSlot(slot keyring.LiveSlot) []string {
+	if slot == keyring.SlotUnified {
+		return []string{s.CLIUnifiedTokenFile, s.DesktopUnifiedTokenFile}
+	}
+	return []string{s.CLITokenFile, s.DesktopTokenFile}
+}
+
+func oppositeSlot(slot keyring.LiveSlot) keyring.LiveSlot {
+	if slot == keyring.SlotUnified {
+		return keyring.SlotLegacy
+	}
+	return keyring.SlotUnified
+}
+
+func slotForCredential(id *token.Identity, acct *Account) keyring.LiveSlot {
+	if id != nil && id.Unified {
+		return keyring.SlotUnified
+	}
+	if acct != nil && acct.Unified {
+		return keyring.SlotUnified
+	}
+	return keyring.SlotLegacy
+}
+
+func (s *Store) readLiveSlotLocked(slot keyring.LiveSlot) (*LiveState, error) {
+	blob, lw, err := s.Backend.ReadLiveSlot(slot)
 	if err == nil && len(bytes.TrimSpace(blob)) > 0 {
 		_, id, pErr := token.Parse(blob)
 		if pErr != nil {
-			return nil, fmt.Errorf("parse live credential: %w", pErr)
+			return nil, fmt.Errorf("parse live %s credential: %w", slot, pErr)
 		}
-		return &LiveState{Raw: blob, Identity: id, LastWritten: lw}, nil
+		return &LiveState{Raw: blob, Identity: id, LastWritten: lw, Slot: slot}, nil
 	}
 	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
 		return nil, err
 	}
 
-	for _, p := range []string{s.CLITokenFile, s.DesktopTokenFile} {
+	for _, p := range s.fallbackFilesForSlot(slot) {
 		if p == "" {
 			continue
 		}
@@ -274,9 +309,21 @@ func (s *Store) readLiveLocked() (*LiveState, error) {
 		if info, sErr := os.Stat(p); sErr == nil {
 			mt = info.ModTime().UTC()
 		}
-		return &LiveState{Raw: raw, Identity: id, LastWritten: mt, FromFile: true}, nil
+		return &LiveState{Raw: raw, Identity: id, LastWritten: mt, FromFile: true, Slot: slot}, nil
 	}
 	return nil, ErrNoLiveCred
+}
+
+func (s *Store) readLiveLocked() (*LiveState, error) {
+	// Antigravity 2.40+ / agy 1.5+ prioritizes the unified credential slot
+	// (gemini:antigravity-unified) whenever present, falling back to legacy
+	// (gemini:antigravity) for unmigrated or older installations.
+	if live, err := s.readLiveSlotLocked(keyring.SlotUnified); err == nil {
+		return live, nil
+	} else if !errors.Is(err, ErrNoLiveCred) {
+		return nil, err
+	}
+	return s.readLiveSlotLocked(keyring.SlotLegacy)
 }
 
 // CaptureLive captures the currently signed-in account into the managed vault.
@@ -294,7 +341,7 @@ func (s *Store) CaptureLive(alias string) (acct Account, created bool, err error
 	if err != nil {
 		return Account{}, false, err
 	}
-	return s.upsertFromLiveLocked(live, alias, false, true)
+	return s.upsertFromLiveLocked(live, alias, true, true)
 }
 
 func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin bool, clearDismissed bool) (Account, bool, error) {
@@ -303,9 +350,23 @@ func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin boo
 		return Account{}, false, err
 	}
 
+	isUnified := live.Identity.Unified || live.Slot == keyring.SlotUnified
+	idx := findByID(cfg.Accounts, live.Identity.AccountID)
+	var migratedFromID string
+	if idx < 0 && live.Identity.Email != "" {
+		if matchIdx := findByEmailAndScope(cfg.Accounts, live.Identity.Email, live.Identity.AuthMethod, live.Identity.ProjectID); matchIdx >= 0 {
+			idx = matchIdx
+			migratedFromID = cfg.Accounts[idx].ID
+		}
+	}
+
 	alias = strings.TrimSpace(alias)
 	if alias != "" {
-		if err := validateAliasAvailable(cfg.Accounts, alias, live.Identity.AccountID); err != nil {
+		selfID := live.Identity.AccountID
+		if migratedFromID != "" {
+			selfID = migratedFromID
+		}
+		if err := validateAliasAvailable(cfg.Accounts, alias, selfID); err != nil {
 			return Account{}, false, err
 		}
 	}
@@ -315,7 +376,6 @@ func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin boo
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	idx := findByID(cfg.Accounts, live.Identity.AccountID)
 	created := idx < 0
 	if created {
 		acct := Account{
@@ -323,6 +383,7 @@ func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin boo
 			Email:      live.Identity.Email,
 			Alias:      alias,
 			AuthMethod: live.Identity.AuthMethod,
+			Unified:    isUnified,
 			ProjectID:  live.Identity.ProjectID,
 			Region:     live.Identity.Region,
 			AddedAt:    now,
@@ -331,26 +392,37 @@ func (s *Store) upsertFromLiveLocked(live *LiveState, alias string, forcePin boo
 		cfg.Accounts = append(cfg.Accounts, acct)
 		idx = len(cfg.Accounts) - 1
 	} else {
+		cfg.Accounts[idx].ID = live.Identity.AccountID
 		if live.Identity.Email != "" {
 			cfg.Accounts[idx].Email = live.Identity.Email
 		}
 		cfg.Accounts[idx].AuthMethod = live.Identity.AuthMethod
+		cfg.Accounts[idx].Unified = isUnified
 		cfg.Accounts[idx].ProjectID = live.Identity.ProjectID
 		cfg.Accounts[idx].Region = live.Identity.Region
 		if alias != "" {
 			cfg.Accounts[idx].Alias = alias
 		}
 		cfg.Accounts[idx].LastUsedAt = now
+		if migratedFromID != "" && cfg.PinnedID == migratedFromID {
+			cfg.PinnedID = live.Identity.AccountID
+		}
 	}
 
 	if clearDismissed {
 		cfg.DismissedIDs = removeID(cfg.DismissedIDs, cfg.Accounts[idx].ID)
+		if migratedFromID != "" {
+			cfg.DismissedIDs = removeID(cfg.DismissedIDs, migratedFromID)
+		}
 	}
 	if forcePin || cfg.PinnedID == "" {
 		cfg.PinnedID = cfg.Accounts[idx].ID
 	}
 	if err := s.saveConfigLocked(cfg); err != nil {
 		return Account{}, false, err
+	}
+	if migratedFromID != "" && migratedFromID != live.Identity.AccountID {
+		_ = s.Backend.DeleteVault(migratedFromID)
 	}
 	return cfg.Accounts[idx], created, nil
 }
@@ -427,6 +499,7 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 			cfg.Accounts[idx].Email = live.Identity.Email
 		}
 		cfg.Accounts[idx].AuthMethod = live.Identity.AuthMethod
+		cfg.Accounts[idx].Unified = live.Identity.Unified || live.Slot == keyring.SlotUnified
 		cfg.Accounts[idx].ProjectID = live.Identity.ProjectID
 		cfg.Accounts[idx].Region = live.Identity.Region
 		cfg.Accounts[idx].LastUsedAt = time.Now().UTC().Format(time.RFC3339)
@@ -457,14 +530,28 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 
 	// 1. Back up the currently live credential and fail fast if recoverability cannot be guaranteed.
 	var prevLiveRaw []byte
+	var prevLiveSlot keyring.LiveSlot
+	var otherLiveRaw []byte
+	var otherLiveSlot keyring.LiveSlot
 	if liveErr == nil && live != nil {
 		prevLiveRaw = append([]byte(nil), live.Raw...)
+		prevLiveSlot = live.Slot
 		if err := s.backupLiveLocked(prevLiveRaw); err != nil {
 			return nil, fmt.Errorf("pre-switch backup failed (switch aborted to protect current login): %w", err)
 		}
 		if prevIdx := findByID(cfg.Accounts, live.Identity.AccountID); prevIdx >= 0 && live.Identity.AccountID != target.ID {
 			if err := s.Backend.WriteVault(live.Identity.AccountID, prevLiveRaw); err == nil {
 				res.SyncedPreviousEmail = cfg.Accounts[prevIdx].Email
+			}
+		}
+		// Also back up the inactive opposite slot if present so clearing it never risks credential loss.
+		if other, oErr := s.readLiveSlotLocked(oppositeSlot(live.Slot)); oErr == nil && other != nil && len(other.Raw) > 0 {
+			otherLiveRaw = append([]byte(nil), other.Raw...)
+			otherLiveSlot = other.Slot
+			if !bytes.Equal(otherLiveRaw, prevLiveRaw) {
+				if err := s.backupLiveLocked(otherLiveRaw); err != nil {
+					return nil, fmt.Errorf("pre-switch secondary slot backup failed (switch aborted): %w", err)
+				}
 			}
 		}
 	}
@@ -498,10 +585,14 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 		}
 	}
 
-	// 3. Write live credential (automatic rollback on failure).
-	if err := s.writeLiveAllLocked(targetBlob); err != nil {
+	// 3. Write live credential to the target slot and clear the opposite slot (automatic rollback on failure).
+	targetSlot := slotForCredential(targetID, &target)
+	if err := s.writeLiveAllLocked(targetSlot, targetBlob); err != nil {
 		if len(prevLiveRaw) > 0 {
-			_ = s.writeLiveAllLocked(prevLiveRaw)
+			_ = s.writeLiveAllLocked(prevLiveSlot, prevLiveRaw)
+			if len(otherLiveRaw) > 0 {
+				_ = s.writeLiveSlotOnlyLocked(otherLiveSlot, otherLiveRaw)
+			}
 		}
 		if desktopStopped {
 			_ = s.Desktop.Relaunch()
@@ -533,6 +624,7 @@ func (s *Store) Switch(selector string, opts SwitchOptions) (*SwitchResult, erro
 	if targetID.Email != "" {
 		cfg.Accounts[idx].Email = targetID.Email
 	}
+	cfg.Accounts[idx].Unified = targetSlot == keyring.SlotUnified
 	cfg.DismissedIDs = removeID(cfg.DismissedIDs, target.ID)
 	cfg.PinnedID = target.ID
 	if err := s.saveConfigLocked(cfg); err != nil {
@@ -581,14 +673,37 @@ func (s *Store) AddViaOfficialLogin(alias string, launchOfficial func() error) (
 
 	prevLive, prevErr := s.readLiveLocked()
 	var prevRaw []byte
+	var prevSlot keyring.LiveSlot
+	var otherRaw []byte
+	var otherSlot keyring.LiveSlot
 	if prevErr == nil && prevLive != nil {
 		prevRaw = append([]byte(nil), prevLive.Raw...)
+		prevSlot = prevLive.Slot
 		if err := s.backupLiveLocked(prevRaw); err != nil {
 			s.mu.Unlock()
 			return Account{}, fmt.Errorf("pre-login backup failed (aborted to protect current login): %w", err)
 		}
 		if idx := findByID(cfg.Accounts, prevLive.Identity.AccountID); idx >= 0 {
 			_ = s.Backend.WriteVault(prevLive.Identity.AccountID, prevRaw)
+		}
+		if other, oErr := s.readLiveSlotLocked(oppositeSlot(prevLive.Slot)); oErr == nil && other != nil && len(other.Raw) > 0 {
+			otherRaw = append([]byte(nil), other.Raw...)
+			otherSlot = other.Slot
+			if !bytes.Equal(otherRaw, prevRaw) {
+				if err := s.backupLiveLocked(otherRaw); err != nil {
+					s.mu.Unlock()
+					return Account{}, fmt.Errorf("pre-login secondary slot backup failed (aborted): %w", err)
+				}
+			}
+		}
+	}
+
+	restorePrev := func() {
+		if len(prevRaw) > 0 {
+			_ = s.writeLiveAllLocked(prevSlot, prevRaw)
+			if len(otherRaw) > 0 {
+				_ = s.writeLiveSlotOnlyLocked(otherSlot, otherRaw)
+			}
 		}
 	}
 
@@ -605,9 +720,7 @@ func (s *Store) AddViaOfficialLogin(alias string, launchOfficial func() error) (
 
 	after, afterErr := s.readLiveLocked()
 	if launchErr != nil || afterErr != nil || after == nil {
-		if len(prevRaw) > 0 {
-			_ = s.writeLiveAllLocked(prevRaw)
-		}
+		restorePrev()
 		if launchErr != nil {
 			return Account{}, fmt.Errorf("official agy sign-in failed: %w", launchErr)
 		}
@@ -616,9 +729,7 @@ func (s *Store) AddViaOfficialLogin(alias string, launchOfficial func() error) (
 
 	acct, _, err := s.upsertFromLiveLocked(after, alias, true, true)
 	if err != nil {
-		if len(prevRaw) > 0 {
-			_ = s.writeLiveAllLocked(prevRaw)
-		}
+		restorePrev()
 		return Account{}, err
 	}
 
@@ -728,6 +839,7 @@ func (s *Store) SetPinned(selector string) (Account, error) {
 type WatchState struct {
 	Initialized bool
 	Present     bool
+	Slot        keyring.LiveSlot
 	LastWritten time.Time
 	Fingerprint string
 }
@@ -757,6 +869,7 @@ func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
 	if errors.Is(err, ErrNoLiveCred) {
 		state.Initialized = true
 		state.Present = false
+		state.Slot = ""
 		state.LastWritten = time.Time{}
 		state.Fingerprint = ""
 		return nil, nil
@@ -768,17 +881,19 @@ func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
 	if !state.Initialized {
 		state.Initialized = true
 		state.Present = true
+		state.Slot = live.Slot
 		state.LastWritten = live.LastWritten
 		state.Fingerprint = live.Identity.Fingerprint
 		return nil, nil
 	}
 
-	if state.Present && live.LastWritten.Equal(state.LastWritten) && live.Identity.Fingerprint == state.Fingerprint {
+	if state.Present && state.Slot == live.Slot && live.LastWritten.Equal(state.LastWritten) && live.Identity.Fingerprint == state.Fingerprint {
 		return nil, nil
 	}
 
 	wasAbsent := !state.Present
 	state.Present = true
+	state.Slot = live.Slot
 	state.LastWritten = live.LastWritten
 	state.Fingerprint = live.Identity.Fingerprint
 
@@ -788,6 +903,18 @@ func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
 	}
 
 	idx := findByID(cfg.Accounts, live.Identity.AccountID)
+	if idx < 0 && live.Identity.Email != "" {
+		if matchIdx := findByEmailAndScope(cfg.Accounts, live.Identity.Email, live.Identity.AuthMethod, live.Identity.ProjectID); matchIdx >= 0 {
+			if _, _, upErr := s.upsertFromLiveLocked(live, "", false, false); upErr != nil {
+				return nil, upErr
+			}
+			cfg, err = s.loadConfigLocked()
+			if err != nil {
+				return nil, err
+			}
+			idx = findByID(cfg.Accounts, live.Identity.AccountID)
+		}
+	}
 	if idx < 0 {
 		// Respect user's explicit removal until they manually run capture or add again.
 		if containsID(cfg.DismissedIDs, live.Identity.AccountID) {
@@ -801,6 +928,11 @@ func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
 	}
 
 	_ = s.Backend.WriteVault(live.Identity.AccountID, live.Raw)
+	isUnified := live.Identity.Unified || live.Slot == keyring.SlotUnified
+	if cfg.Accounts[idx].Unified != isUnified {
+		cfg.Accounts[idx].Unified = isUnified
+		_ = s.saveConfigLocked(cfg)
+	}
 
 	if wasAbsent {
 		cfg.PinnedID = cfg.Accounts[idx].ID
@@ -812,8 +944,11 @@ func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
 		pinIdx := findByID(cfg.Accounts, cfg.PinnedID)
 		if pinIdx >= 0 {
 			if pinBlob, vErr := s.Backend.ReadVault(cfg.PinnedID); vErr == nil {
-				if wErr := s.writeLiveAllLocked(pinBlob); wErr == nil {
+				_, pinID, _ := token.Parse(pinBlob)
+				pinSlot := slotForCredential(pinID, &cfg.Accounts[pinIdx])
+				if wErr := s.writeLiveAllLocked(pinSlot, pinBlob); wErr == nil {
 					if newLive, rErr := s.readLiveLocked(); rErr == nil {
+						state.Slot = newLive.Slot
 						state.LastWritten = newLive.LastWritten
 						state.Fingerprint = newLive.Identity.Fingerprint
 					}
@@ -826,38 +961,22 @@ func (s *Store) WatchTick(state *WatchState) (*WatchEvent, error) {
 	return &WatchEvent{Kind: "refreshed", Account: cfg.Accounts[idx]}, nil
 }
 
-func (s *Store) writeLiveAllLocked(blob []byte) error {
-	err := s.Backend.WriteLive(blob)
-	wroteKeyring := err == nil
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
+func (s *Store) ensureUnifiedSessionFlagLocked() error {
+	if len(s.UnifiedSessionFlagFiles) == 0 || s.UnifiedSessionFlagFiles[0] == "" {
+		return nil
+	}
+	p := s.UnifiedSessionFlagFiles[0]
+	if _, err := os.Stat(p); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-
-	wroteFallback := false
-	for _, p := range []string{s.CLITokenFile, s.DesktopTokenFile} {
-		if p == "" {
-			continue
-		}
-		_, statErr := os.Stat(p)
-		if statErr == nil || (!wroteKeyring && p == s.CLITokenFile) {
-			if fErr := desktop.WriteFileAtomic(p, blob, 0o600); fErr == nil {
-				wroteFallback = true
-			} else if !wroteKeyring {
-				return fErr
-			}
-		}
-	}
-	if !wroteKeyring && !wroteFallback {
-		return fmt.Errorf("could not write live credential to keyring or fallback file: %w", err)
-	}
-	return nil
+	return desktop.WriteFileAtomic(p, []byte{}, 0o600)
 }
 
-func (s *Store) clearLiveAllLocked() error {
-	if err := s.Backend.DeleteLive(); err != nil {
-		return err
-	}
-	for _, p := range []string{s.CLITokenFile, s.DesktopTokenFile} {
+func (s *Store) removeUnifiedSessionFlagsLocked() error {
+	for _, p := range s.UnifiedSessionFlagFiles {
 		if p == "" {
 			continue
 		}
@@ -866,6 +985,76 @@ func (s *Store) clearLiveAllLocked() error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) writeLiveSlotOnlyLocked(slot keyring.LiveSlot, blob []byte) error {
+	err := s.Backend.WriteLiveSlot(slot, blob)
+	wroteKeyring := err == nil
+	if err != nil && !errors.Is(err, keyring.ErrNotFound) && !errors.Is(err, keyring.ErrDataTooBig) {
+		return err
+	}
+
+	files := s.fallbackFilesForSlot(slot)
+	wroteFallback := false
+	for i, p := range files {
+		if p == "" {
+			continue
+		}
+		_, statErr := os.Stat(p)
+		if statErr == nil || (!wroteKeyring && i == 0) {
+			if fErr := desktop.WriteFileAtomic(p, blob, 0o600); fErr == nil {
+				wroteFallback = true
+			} else if !wroteKeyring {
+				return fErr
+			}
+		}
+	}
+	if !wroteKeyring && !wroteFallback {
+		return fmt.Errorf("could not write live %s credential to keyring or fallback file: %w", slot, err)
+	}
+	if slot == keyring.SlotUnified {
+		_ = s.ensureUnifiedSessionFlagLocked()
+	}
+	return nil
+}
+
+func (s *Store) clearLiveSlotLocked(slot keyring.LiveSlot) error {
+	if err := s.Backend.DeleteLiveSlot(slot); err != nil {
+		return err
+	}
+	for _, p := range s.fallbackFilesForSlot(slot) {
+		if p == "" {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if slot == keyring.SlotUnified {
+		if err := s.removeUnifiedSessionFlagsLocked(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeLiveAllLocked writes blob to the target slot first, then clears the opposite slot
+// so Antigravity 2.40+ / agy 1.5+ never sees a stale credential in the other slot.
+func (s *Store) writeLiveAllLocked(slot keyring.LiveSlot, blob []byte) error {
+	if err := s.writeLiveSlotOnlyLocked(slot, blob); err != nil {
+		return err
+	}
+	if err := s.clearLiveSlotLocked(oppositeSlot(slot)); err != nil {
+		return fmt.Errorf("clear opposite %s credential slot: %w", oppositeSlot(slot), err)
+	}
+	return nil
+}
+
+func (s *Store) clearLiveAllLocked() error {
+	if err := s.clearLiveSlotLocked(keyring.SlotUnified); err != nil {
+		return err
+	}
+	return s.clearLiveSlotLocked(keyring.SlotLegacy)
 }
 
 func (s *Store) backupLiveLocked(raw []byte) error {
@@ -956,6 +1145,18 @@ func findByID(accounts []Account, id string) int {
 	}
 	for i, a := range accounts {
 		if a.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func findByEmailAndScope(accounts []Account, email, authMethod, projectID string) int {
+	if strings.TrimSpace(email) == "" {
+		return -1
+	}
+	for i, a := range accounts {
+		if strings.EqualFold(a.Email, email) && a.AuthMethod == authMethod && a.ProjectID == projectID {
 			return i
 		}
 	}

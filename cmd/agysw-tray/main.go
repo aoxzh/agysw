@@ -23,8 +23,8 @@ import (
 	"agysw/internal/updater"
 )
 
-// version is overridden at build time via -ldflags "-X main.version=0.2.2".
-var version = "0.2.2"
+// version is overridden at build time via -ldflags "-X main.version=0.2.3".
+var version = "0.2.3"
 
 const (
 	wmApp         = 0x8000

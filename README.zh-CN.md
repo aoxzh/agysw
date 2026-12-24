@@ -100,10 +100,10 @@ irm https://raw.githubusercontent.com/aoxzh/agysw/main/scripts/install.ps1 | iex
 
 ```bash
 # macOS 通用版 .dmg/.zip（需安装 Xcode Command Line Tools）
-bash gui/macos/package.sh 0.2.2 dist
+bash gui/macos/package.sh 0.2.3 dist
 
 # Linux .deb + .tar.gz（需 libgtk-3-dev 与 libayatana-appindicator3-dev）
-bash gui/linux/package-deb.sh 0.2.2 amd64 dist
+bash gui/linux/package-deb.sh 0.2.3 amd64 dist
 ```
 
 ## 上手使用

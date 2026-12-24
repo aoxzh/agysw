@@ -25,15 +25,19 @@ func NewDefaultBackend(vaultDir string) Backend {
 }
 
 func (b *WindowsBackend) DisplayName() string {
-	return "Windows Credential Manager (gemini:antigravity)"
+	return "Windows Credential Manager (gemini:antigravity-unified / gemini:antigravity)"
+}
+
+func (b *WindowsBackend) SlotDisplayName(slot LiveSlot) string {
+	return fmt.Sprintf("Windows Credential Manager (%s)", b.liveTarget(slot))
 }
 
 func (b *WindowsBackend) BackupExtension() string {
 	return ".dpapi"
 }
 
-func (b *WindowsBackend) liveTarget() string {
-	return wincred.TargetName(LiveService, LiveAccount)
+func (b *WindowsBackend) liveTarget(slot LiveSlot) string {
+	return wincred.TargetName(LiveService, AccountForSlot(slot))
 }
 
 func (b *WindowsBackend) vaultTarget(accountID string) string {
@@ -44,8 +48,8 @@ func (b *WindowsBackend) vaultFile(accountID string) string {
 	return filepath.Join(b.VaultDir, accountID+".dpapi")
 }
 
-func (b *WindowsBackend) ReadLive() ([]byte, time.Time, error) {
-	entry, err := wincred.ReadGeneric(b.liveTarget())
+func (b *WindowsBackend) ReadLiveSlot(slot LiveSlot) ([]byte, time.Time, error) {
+	entry, err := wincred.ReadGeneric(b.liveTarget(slot))
 	if err != nil {
 		if errors.Is(err, wincred.ErrNotFound) {
 			return nil, time.Time{}, ErrNotFound
@@ -55,16 +59,17 @@ func (b *WindowsBackend) ReadLive() ([]byte, time.Time, error) {
 	return entry.Blob, entry.LastWritten, nil
 }
 
-func (b *WindowsBackend) WriteLive(blob []byte) error {
-	err := wincred.WriteGeneric(b.liveTarget(), LiveAccount, blob)
+func (b *WindowsBackend) WriteLiveSlot(slot LiveSlot, blob []byte) error {
+	acct := AccountForSlot(slot)
+	err := wincred.WriteGeneric(b.liveTarget(slot), acct, blob)
 	if errors.Is(err, wincred.ErrDataTooBig) {
 		return ErrDataTooBig
 	}
 	return err
 }
 
-func (b *WindowsBackend) DeleteLive() error {
-	return wincred.DeleteGeneric(b.liveTarget())
+func (b *WindowsBackend) DeleteLiveSlot(slot LiveSlot) error {
+	return wincred.DeleteGeneric(b.liveTarget(slot))
 }
 
 func (b *WindowsBackend) ReadVault(accountID string) ([]byte, error) {

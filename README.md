@@ -100,10 +100,10 @@ Or download `agysw-*-windows-amd64.zip` / `windows-arm64.zip` from [GitHub Relea
 
 ```bash
 # macOS universal .dmg/.zip (requires Xcode CLI tools)
-bash gui/macos/package.sh 0.2.2 dist
+bash gui/macos/package.sh 0.2.3 dist
 
 # Linux .deb + .tar.gz (requires libgtk-3-dev & libayatana-appindicator3-dev)
-bash gui/linux/package-deb.sh 0.2.2 amd64 dist
+bash gui/linux/package-deb.sh 0.2.3 amd64 dist
 ```
 
 ## Quick Start

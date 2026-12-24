@@ -31,27 +31,32 @@ func NewDefaultBackend(vaultDir string) Backend {
 }
 
 func (b *DarwinBackend) DisplayName() string {
-	return "macOS Keychain (gemini / antigravity)"
+	return "macOS Keychain (gemini / antigravity-unified, antigravity)"
+}
+
+func (b *DarwinBackend) SlotDisplayName(slot LiveSlot) string {
+	return fmt.Sprintf("macOS Keychain (%s / %s)", LiveService, AccountForSlot(slot))
 }
 
 func (b *DarwinBackend) BackupExtension() string {
 	return ".enc"
 }
 
-func (b *DarwinBackend) ReadLive() ([]byte, time.Time, error) {
-	blob, err := macGet(LiveService, LiveAccount)
+func (b *DarwinBackend) ReadLiveSlot(slot LiveSlot) ([]byte, time.Time, error) {
+	acct := AccountForSlot(slot)
+	blob, err := macGet(LiveService, acct)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	return blob, macModTime(LiveService, LiveAccount), nil
+	return blob, macModTime(LiveService, acct), nil
 }
 
-func (b *DarwinBackend) WriteLive(blob []byte) error {
-	return macSet(LiveService, LiveAccount, blob)
+func (b *DarwinBackend) WriteLiveSlot(slot LiveSlot, blob []byte) error {
+	return macSet(LiveService, AccountForSlot(slot), blob)
 }
 
-func (b *DarwinBackend) DeleteLive() error {
-	return macDelete(LiveService, LiveAccount)
+func (b *DarwinBackend) DeleteLiveSlot(slot LiveSlot) error {
+	return macDelete(LiveService, AccountForSlot(slot))
 }
 
 func (b *DarwinBackend) ReadVault(accountID string) ([]byte, error) {
